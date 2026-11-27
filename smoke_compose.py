@@ -1,0 +1,96 @@
+"""Exercise the actual Compose file exchange using synthetic, private inputs."""
+
+import fcntl
+import os
+import sqlite3
+import subprocess
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+PROBE = r"""
+from contextlib import closing
+import fcntl
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
+from validation import GEO, check_core
+
+path = Path("/app-data/db/sublink.db")
+with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+    assert db.execute("SELECT value FROM probe").fetchone() == ("committed to WAL",)
+try:
+    Path("/app-data/template/forbidden").touch()
+except OSError:
+    pass
+else:
+    raise AssertionError("Publisher can write the template mount")
+with Path("/rule-state/.publish.lock").open("rb") as lock:
+    try:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        pass
+    else:
+        raise AssertionError("Publisher did not see the host rule writer lock")
+
+with TemporaryDirectory(dir="/validation", prefix="run-") as work:
+    run = Path(work)
+    for name in GEO.values():
+        (run / name).write_bytes(b"unused synthetic fixture")
+    check_core(run, "openclash", "preflight", b"mode: rule\nrules:\n  - MATCH,DIRECT\n")
+    try:
+        check_core(run, "flclash", "native", b"mode: rule\nrules:\n  - MATCH,missing-group\n")
+    except RuntimeError as error:
+        assert str(error) == "Offline Mihomo validation failed or result did not match inputs"
+    else:
+        raise AssertionError("Mihomo accepted an unknown policy group")
+print("Compose validator: accepted the valid profile and rejected an invalid group")
+"""
+
+
+def main():
+    base = Path(__file__).resolve().parent
+    with TemporaryDirectory(prefix="subscriptions-smoke-") as temporary:
+        root = Path(temporary)
+        settings = {name: str(root / name.lower()) for name in (
+            "SUBLINK_DB", "SUBLINK_TEMPLATES", "SUBLINK_LOGS", "RULES_STATE",
+            "PUBLISHER_STATE", "VALIDATION_SPOOL",
+        )}
+        for directory in settings.values():
+            Path(directory).mkdir(mode=0o700)
+        settings.update(
+            PUBLISHER_CONFIG=str(base / "publisher.example.json"),
+            PUBLISHER_KEY=str(root / "synthetic.key"), SUBLINK_ADMIN_PASSWORD="fixture-do-not-use",
+            PUBLISHER_USER=f"{os.getuid()}:{os.getgid()}", PUBLISH_SCHEDULE_ENABLED="0",
+            SUBSCRIPTIONS_IMAGE=os.environ.get("SUBSCRIPTIONS_IMAGE", "home-subscriptions:local"),
+        )
+        Path(settings["PUBLISHER_KEY"]).write_text("synthetic fixture\n")
+        command = ["docker", "compose", "-f", str(base / "compose.yaml"), "-p", f"subsmoke-{uuid4().hex}"]
+        env = os.environ | settings
+
+        def compose(*arguments, **options):
+            return subprocess.run([*command, *arguments], env=env, timeout=180, check=True, **options)
+
+        compose("config", "-q")
+        path = Path(settings["SUBLINK_DB"]) / "sublink.db"
+        with closing(sqlite3.connect(path)) as live, Path(settings["RULES_STATE"], ".publish.lock").open("w") as lock:
+            live.execute("PRAGMA journal_mode=WAL")
+            live.execute("CREATE TABLE probe(value)")
+            live.execute("INSERT INTO probe VALUES ('committed to WAL')")
+            live.commit()
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                compose("up", "-d", "--no-deps", "--pull", "never", "validator")
+                identity = compose("ps", "-q", "validator", capture_output=True, text=True).stdout.strip()
+                mode = subprocess.check_output(
+                    ["docker", "inspect", "-f", "{{.HostConfig.NetworkMode}}", identity], text=True, timeout=15,
+                ).strip()
+                assert mode == "none"
+                compose("run", "--rm", "--no-deps", "-T", "publisher", "python3", "-", input=PROBE, text=True)
+            finally:
+                compose("down", "--remove-orphans")
+
+
+if __name__ == "__main__":
+    main()

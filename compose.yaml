@@ -1,0 +1,60 @@
+name: sublink-pro
+
+services:
+  sublinkpro:
+    image: zerodeng/sublink-pro:v1.3.0@sha256:1f00a4d04500f4d9dc3f6441b890f89d76a48623b5ac14a386ed5306a9093f3d
+    restart: unless-stopped
+    ports:
+      - "${SUBLINK_BIND_ADDRESS:-127.0.0.1}:${SUBLINK_PORT:-18085}:8000"
+    environment:
+      TZ: Asia/Shanghai
+      GIN_MODE: release
+      SUBLINK_PORT: "8000"
+      SUBLINK_DB_PATH: /app/db
+      SUBLINK_DSN: "sqlite:///app/db/sublink.db?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+      SUBLINK_LOG_PATH: /app/logs
+      SUBLINK_ADMIN_PASSWORD: "${SUBLINK_ADMIN_PASSWORD:?private administrator password required}"
+      SUBLINK_CAPTCHA_MODE: "${SUBLINK_CAPTCHA_MODE:-2}"
+      SUBLINK_TRUSTED_PROXIES: "${SUBLINK_TRUSTED_PROXIES:-127.0.0.1/32}"
+    volumes:
+      - {type: bind, source: "${SUBLINK_DB:?}", target: /app/db, bind: {create_host_path: false}}
+      - {type: bind, source: "${SUBLINK_TEMPLATES:?}", target: /app/template, bind: {create_host_path: false}}
+      - {type: bind, source: "${SUBLINK_LOGS:?}", target: /app/logs, bind: {create_host_path: false}}
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--output", "/dev/null", "http://127.0.0.1:8000/api/v1/version"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    logging:
+      driver: json-file
+      options: {max-size: 10m, max-file: "3"}
+  publisher:
+    image: "${SUBSCRIPTIONS_IMAGE:?candidate image required}"
+    restart: unless-stopped
+    user: "${PUBLISHER_USER:-1000:1000}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 6m
+    environment:
+      PUBLISH_SCHEDULE_ENABLED: "${PUBLISH_SCHEDULE_ENABLED:-0}"
+    volumes:
+      - {type: bind, source: "${SUBLINK_DB:?}", target: /app-data/db, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: "${SUBLINK_TEMPLATES:?}", target: /app-data/template, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: "${RULES_STATE:?}", target: /rule-state, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: "${PUBLISHER_CONFIG:?}", target: /run/publisher/config.json, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: "${PUBLISHER_KEY:?}", target: /run/publisher/maintenance.key, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: "${PUBLISHER_STATE:?}", target: /publisher-state, bind: {create_host_path: false}}
+      - &validation {type: bind, source: "${VALIDATION_SPOOL:?}", target: /validation, bind: {create_host_path: false}}
+  validator:
+    image: "${SUBSCRIPTIONS_IMAGE:?candidate image required}"
+    command: ["python3", "/app/validation.py"]
+    restart: unless-stopped
+    user: "${PUBLISHER_USER:-1000:1000}"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - *validation

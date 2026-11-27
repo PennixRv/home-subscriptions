@@ -1,0 +1,9 @@
+*
+!Dockerfile
+!.dockerignore
+!LICENSE
+!publisher.py
+!schedule.py
+!state.py
+!validation.py
+!home-managed.js

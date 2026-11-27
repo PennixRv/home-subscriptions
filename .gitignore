@@ -1,0 +1,7 @@
+.env
+*.key
+*.log
+__pycache__/
+.venv/
+.ruff_cache/
+/private/

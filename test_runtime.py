@@ -1,0 +1,68 @@
+import json
+import unittest
+from datetime import UTC, datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import publisher
+import schedule
+import validation
+
+
+class RuntimeTest(unittest.TestCase):
+    def test_example_is_valid_and_duplicate_sources_are_rejected(self):
+        with TemporaryDirectory() as temporary, patch.multiple(
+            publisher, API=publisher.API, INVENTORY_CIDR=publisher.INVENTORY_CIDR,
+            PREFIX=publisher.PREFIX, ROOT_DNS=publisher.ROOT_DNS, SOURCES=publisher.SOURCES,
+        ):
+            example = Path(__file__).with_name("publisher.example.json")
+            self.assertEqual(publisher.load_configuration(example).domain, "home.example.org")
+            path = Path(temporary) / "config.json"
+            config = json.loads(example.read_bytes())
+            config["sources"]["L"] = config["sources"]["D"]
+            path.write_text(json.dumps(config))
+            with self.assertRaisesRegex(ValueError, "Invalid D/L source mapping"):
+                publisher.load_configuration(path)
+
+    def test_due_slot_wraps_at_midnight_and_never_replays_an_older_slot(self):
+        self.assertEqual(schedule.due_slot(datetime(2026, 1, 1, 16, 4, tzinfo=UTC)).isoformat(),
+                         "2026-01-01T23:35:00+08:00")
+        with TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            calls = []
+            schedule.attempt("2026-01-02T00:05", home, lambda: calls.append("first"))
+            schedule.attempt("2026-01-02T00:05", home, lambda: calls.append("again"))
+            (home / "pending-release.json").write_text("{}")
+            schedule.attempt("2026-01-02T00:35", home, lambda: calls.append("blocked"))
+            self.assertEqual(calls, ["first"])
+            self.assertEqual(json.loads((home / ".scheduled-slot.json").read_bytes())["status"], "verified")
+
+    def test_changed_bytes_and_new_worker_cannot_reuse_result(self):
+        for change in ("configuration", "geo", "worker"):
+            with self.subTest(change=change), TemporaryDirectory() as temporary:
+                directory = Path(temporary) / "run-fixture"
+                directory.mkdir()
+                for geo in validation.GEO.values():
+                    (directory / geo).write_bytes(b"fixture")
+                seen = ["worker"]
+
+                def serve(_, directory=directory, change=change, seen=seen):
+                    request, = directory.glob("*.request")
+                    job = json.loads(request.read_bytes())
+                    validation.emit(request.with_suffix(".result"), {"job": job, "passed": True})
+                    if change == "worker":
+                        seen[0] = "replacement"
+                    else:
+                        f = job["profile"] if change == "configuration" else "GeoIP.dat"
+                        (directory / f).write_text("changed")
+
+                with (
+                    patch.multiple(validation, sleep=serve, live_worker=lambda _, seen=seen: seen[0]),
+                    self.assertRaisesRegex(RuntimeError, "stopped or restarted|did not match"),
+                ):
+                    validation.check_core(directory, "openclash", "preflight", b"fixture")
+
+
+if __name__ == "__main__":
+    unittest.main()

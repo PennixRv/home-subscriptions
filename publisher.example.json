@@ -1,0 +1,10 @@
+{
+  "api": "http://sublinkpro:8000",
+  "verify_origin": "https://subscriptions.example.org",
+  "geo_origin": "https://rules.example.org/geo",
+  "domain": "home.example.org",
+  "prefix": "example-",
+  "sources": {"D": "source-a", "L": "source-b"},
+  "inventory_cidr": "192.0.2.10/32",
+  "dns_overrides": {"openclash": {}, "flclash": {}}
+}
