@@ -1,14 +1,18 @@
 import argparse
 import fcntl
 import hashlib
+import http.client
 import json
+import logging
 import os
 import re
 import sqlite3
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, nullcontext
 from copy import deepcopy
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta, timezone
+from functools import partial
 from ipaddress import ip_network
 from math import isfinite
 from pathlib import Path
@@ -26,6 +30,9 @@ from urllib.request import (
 
 import yaml
 
+from node_probe import collect_round, explicit_paths, speed_band, validate_settings
+from qualification import HOUR, Observation, qualified_deadlines
+from source_fetch import download_source, source_tunnel
 from state import sync_directory, write_state
 from validation import GEO, check_core
 
@@ -40,13 +47,18 @@ ROOT_DNS = {kind: {} for kind in ROOTS}
 SOURCES = ("source-a", "source-b")
 INVENTORY_CIDR = ""
 UPDATE_HOURS = 6
+GUARDED_PROTOCOL = "__managed_snapshot_only__"
+# Known original home-network renderer, before the Telegram placeholder was added.
+ORIGINAL_SCRIPT_DIGEST = "aedc1dbc77b7c1f37cfb1eb5a934b158f31c0860abeab780cc4f89a4773f5cd5"
 DEFAULT = "🛡️ 默认代理"
 BASE = "家庭基础"
 PREFERRED = "家庭优选"
 MANUAL = "手动选择"
 DIRECT_GROUP = "🎯 全球直连"
 TELEGRAM_GROUP = "💬 Telegram"
+DOWNLOAD_GROUP = "📥 代理下载"
 AI = {"🤖 ChatGPT", "🤖 Claude", "🤖 Gemini"}
+AI_SERVICE = {"🤖 ChatGPT": "openai", "🤖 Claude": "claude", "🤖 Gemini": "gemini"}
 UNMANAGED_FILTERS = ["ip_blacklist", "delay_time", "min_speed", "country_whitelist", "country_blacklist", "node_name_rule", "node_name_preprocess", "node_name_whitelist", "node_name_blacklist", "tag_whitelist", "tag_blacklist", "protocol_whitelist", "protocol_blacklist", "deduplication_rule", "max_fraud_score", "only_residential", "only_native", "residential_type", "ip_type", "quality_status", "unlock_provider", "unlock_status", "unlock_keyword", "unlock_rules"]
 
 
@@ -56,6 +68,7 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 MANAGEMENT_HTTP = build_opener(ProxyHandler({}), NoRedirect())
+LOGGER = logging.getLogger(__name__)
 
 
 def load_configuration(path):
@@ -63,7 +76,7 @@ def load_configuration(path):
     config = json.loads(path.read_bytes())
     fields = {"api", "verify_origin", "geo_origin", "domain", "prefix", "sources",
               "inventory_cidr", "dns_overrides"}
-    if not isinstance(config, dict) or fields != set(config):
+    if not isinstance(config, dict) or set(config) - {"probes"} != fields:
         raise ValueError("Invalid publisher configuration keys")
 
     for key in ("api", "verify_origin", "geo_origin"):
@@ -92,7 +105,8 @@ def load_configuration(path):
     ROOT_DNS = config["dns_overrides"]
     derive_profiles({"dns": {"fake-ip-filter": ["+.lan", "+.local", f'+.{config["domain"]}']}}, ROOT_DNS)
     return argparse.Namespace(domain=config["domain"], geo_origin=config["geo_origin"],
-                              verify_origin=config["verify_origin"])
+                              verify_origin=config["verify_origin"],
+                              probes=validate_settings(config["probes"]) if "probes" in config else None)
 
 
 def request(url, key=None, form=None, body=None, update_hours=None):
@@ -151,37 +165,58 @@ def original_proxies(members):
     originals = {}
     for source in sorted({node["source"] for node in members.values()}):
         source_members = {name: node for name, node in members.items() if node["source"] == source}
-        identity = json.dumps(sorted(native_inventory(source_members)), ensure_ascii=False)
-        cache_id = hashlib.sha256(identity.encode()).hexdigest()
+        with closing(sqlite3.connect(DB.as_uri() + "?mode=ro", uri=True, timeout=10)) as db:
+            settings = db.execute(
+                """SELECT url, user_agent, request_headers, download_with_proxy, proxy_link,
+                          skip_tls_verify, last_run_time FROM airports WHERE name=?""",
+                (source,),
+            ).fetchone()
+        if settings is None:
+            raise RuntimeError(f"Cannot verify original proxy fields for {source}")
+        nodes = sorted(native_inventory(source_members))
+
+        def revision(value):
+            return hashlib.sha256(json.dumps(value, ensure_ascii=False).encode()).hexdigest()
+
+        cache_id = revision([settings, nodes])
+        input_id = revision([settings[:-1], nodes])
         path = HOME / f"source-fields-{source}.json"
         cache = json.loads(path.read_bytes()) if path.exists() else {}
-        if cache.get("revision") != cache_id:
-            with closing(sqlite3.connect(DB.as_uri() + "?mode=ro", uri=True, timeout=10)) as db:
-                url, user_agent, custom_headers = db.execute(
-                    "SELECT url, user_agent, request_headers FROM airports WHERE name=?", (source,)
-                ).fetchone()
+        cached = cache.get("proxies")
+        matches = isinstance(cached, dict) and cached.keys() == source_members.keys()
+        url, user_agent, custom_headers, via_proxy, proxy_link, skip_tls_verify, _ = settings
+        if skip_tls_verify or (via_proxy and not proxy_link):
+            raise RuntimeError(f"Cannot verify original proxy fields for {source}")
+        if not matches or cache.get("revision") != cache_id:
             try:
-                headers = {"User-Agent": user_agent or "clash.meta"}
-                headers.update(json.loads(custom_headers or "{}") or {})
-                with urlopen(Request(url, headers=headers), timeout=20) as response:
-                    data = response.read(10 * 1024 * 1024 + 1)
-                if len(data) > 10 * 1024 * 1024:
-                    raise ValueError("Source payload exceeded limit")
+                with (source_tunnel(proxy_link) if via_proxy else nullcontext()) as port:
+                    data = download_source(url, user_agent, custom_headers, port)
+            except (OSError, http.client.HTTPException):
+                # The old publisher attested the same complete native node identity, without source settings.
+                legacy = "input_revision" not in cache and cache.get("revision") == revision(nodes)
+                if matches and (cache.get("input_revision") == input_id or legacy):
+                    LOGGER.warning("Original source unavailable; using verified unchanged cached fields: %s", source)
+                    originals.update(cached)
+                    continue
+                raise RuntimeError(f"Cannot verify original proxy fields for {source}") from None
+            except (RuntimeError, KeyError, TypeError, ValueError):
+                raise RuntimeError(f"Cannot verify original proxy fields for {source}") from None
+            try:
                 proxies = yaml.safe_load(data)["proxies"]
                 source_proxies = {
                     node["name"]: node for node in proxies if node["name"] in source_members
                 }
-            except (OSError, KeyError, TypeError, ValueError, yaml.YAMLError):
+            except (KeyError, TypeError, ValueError, yaml.YAMLError):
                 raise RuntimeError(f"Cannot verify original proxy fields for {source}") from None
             if set(source_proxies) != set(source_members):
                 raise RuntimeError(f"Original and native proxy inventories differ for {source}")
-            cache = {"revision": cache_id, "proxies": source_proxies}
+            cache = {"revision": cache_id, "input_revision": input_id, "proxies": source_proxies}
             write_state(path, cache)
         originals.update(cache["proxies"])
     return originals
 
 
-def read_subscription(name, template_name, airports, script_id=None, private=False):
+def read_subscription(name, template_name, airports, script_id=None, private=False, guarded=False):
     def require(condition, field):
         if not condition:
             raise RuntimeError(f"Unexpected native {field} for {name}")
@@ -207,7 +242,10 @@ def read_subscription(name, template_name, airports, script_id=None, private=Fal
         require(row["refresh_usage_on_request"] == 1 and row["update_interval"] == UPDATE_HOURS,
                 "refresh settings")
         for field in UNMANAGED_FILTERS:
-            require(not row[field], field)
+            if guarded and field == "protocol_whitelist":
+                require(row[field] == GUARDED_PROTOCOL, field)
+            else:
+                require(not row[field], field)
         sources = db.execute(
             """SELECT a.id, a.enabled FROM subcription_airports sa
                JOIN airports a ON a.id=sa.airport_id WHERE sa.subcription_id=?
@@ -243,13 +281,21 @@ def template(key, name, content, exists=False):
     })
 
 
-def ensure_script(key):
+def managed_script(key):
     name = PREFIX + "managed"
-    source = Path(__file__).with_name("home-managed.js").read_text()
     records = [row for row in api(key, "script/list") if row.get("name", row.get("Name")) == name]
-    if len(records) != 1 or records[0].get("content", records[0].get("Content")) != source:
+    if len(records) != 1:
+        raise RuntimeError("Existing native managed script is missing or ambiguous")
+    row = records[0]
+    return (row.get("id", row.get("ID")), row.get("content", row.get("Content")))
+
+
+def ensure_script(key):
+    source = Path(__file__).with_name("home-managed.js").read_text()
+    script_id, content = managed_script(key)
+    if content != source:
         raise RuntimeError("Existing native managed script is missing, ambiguous or differs")
-    return records[0].get("id", records[0].get("ID"))
+    return script_id
 
 
 def age_window(stamp, now):
@@ -279,7 +325,6 @@ def managed_proxies(proxies, members, originals, registry, now=None):
     rename = {}
     preferred = {}
     telegram = []
-    unlock_observations = {provider: set() for provider in ("openai", "claude", "gemini")}
     retained = []
     seen = {}
     previous_schema = registry.get("version", 1)
@@ -319,17 +364,45 @@ def managed_proxies(proxies, members, originals, registry, now=None):
             if (node["speed_status"] == "success" and speed_expiry is not None
                     and speed is not None and isfinite(speed) and speed > 0):
                 telegram.append((-speed, name, min(expiry, speed_expiry)))
-        if age_window(node["unlock_check_at"], now) is not None:
-            for result in json.loads(node["unlock_summary"] or "{}").get("providers", []):
-                provider = result.get("provider")
-                if provider in unlock_observations and result.get("status") == "available":
-                    unlock_observations[provider].add(name)
     for node in retained:
         if node.get("dialer-proxy") in rename:
             node["dialer-proxy"] = rename[node["dialer-proxy"]]
     registry["version"] = 2
-    return (retained, preferred, [(name, until) for _, name, until in sorted(telegram)],
-            {provider: len(names) for provider, names in unlock_observations.items()})
+    return retained, preferred, [(name, until) for _, name, until in sorted(telegram)], rename
+
+
+def native_ai_observations(proxies, aliases, members, now):
+    paths = explicit_paths(proxies)
+    latest = {}
+    for source, name in aliases.items():
+        row = members[source]
+        expiry = age_window(row["unlock_check_at"], now)
+        if name not in paths or expiry is None:
+            continue
+        stamp = expiry - 12 * HOUR
+        try:
+            payload = json.loads(row["unlock_summary"] or "{}")
+        except json.JSONDecodeError:
+            continue
+        results = payload.get("providers") if isinstance(payload, dict) else None
+        for result in results if isinstance(results, list) else ():
+            if not isinstance(result, dict):
+                continue
+            provider = result.get("provider")
+            if provider not in AI_SERVICE.values():
+                continue
+            identity = paths[name][1]
+            region = result.get("region")
+            region = region.strip().upper() if isinstance(region, str) else None
+            status = "success" if result.get("status") == "available" else "failed"
+            key = identity, provider
+            item = Observation(identity, provider, stamp, stamp, status, region)
+            prior = latest.get(key)
+            if prior is None or stamp > prior.observed_at:
+                latest[key] = item
+            elif stamp == prior.observed_at and item != prior:
+                latest[key] = Observation(identity, provider, stamp, stamp, "failed")
+    return list(latest.values())
 
 
 def groups(targets, proxies):
@@ -420,8 +493,171 @@ def rendered_profile(template, preferred, telegram=()):
     return config
 
 
+def snapshot_stamp(wire):
+    return "h" + hashlib.sha256(json.dumps(
+        wire, ensure_ascii=True, separators=(",", ":"), sort_keys=True, allow_nan=False,
+    ).encode("ascii")).hexdigest()
+
+
+def guarded_template(profile, node_until, group_until):
+    """Keep the unprocessed native YAML safe even when both scripts fail."""
+    if any(key in profile for key in ("proxy-providers", "x-home-snapshot",
+                                      "x-home-preferred", "x-home-telegram")):
+        raise ValueError("Guarded profiles require explicit, resolved node and group lists")
+    nodes = {node["name"] for node in profile["proxies"]}
+    if len(nodes) != len(profile["proxies"]) or nodes != set(node_until):
+        raise ValueError("Guarded profile requires one expiry per explicit node")
+    groups_by_name = {group["name"]: group for group in profile["proxy-groups"]}
+    if len(groups_by_name) != len(profile["proxy-groups"]) or nodes & set(groups_by_name):
+        raise ValueError("Conflicting proxy and group names")
+    if (nodes | set(groups_by_name)) & {"DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"}:
+        raise ValueError("Reserved proxy name")
+    if any(name not in groups_by_name or set(expiries) - nodes or
+           not set(expiries) <= set(groups_by_name[name]["proxies"])
+           for name, expiries in group_until.items()):
+        raise ValueError("Unexpected group eligibility entry")
+    for name in AI & set(groups_by_name):
+        members = groups_by_name[name]["proxies"]
+        if members != ["REJECT"] and (not members or
+                set(members) != set(group_until.get(name, {}))):
+            raise ValueError("Strict groups require individual eligible node members")
+    for group in groups_by_name.values():
+        if not group["proxies"] or any(group.get(k) for k in ("use", "include-all", "include-all-proxies",
+                                                             "include-all-providers")):
+            raise ValueError("Guarded groups cannot use automatic membership")
+    dependencies = {
+        node["name"]: [node["dialer-proxy"]] if node.get("dialer-proxy") else []
+        for node in profile["proxies"]
+    }
+    if any(set(members) - nodes for members in dependencies.values()):
+        raise ValueError("Guarded dialers must reference explicit nodes")
+    dependencies.update({name: group["proxies"] for name, group in groups_by_name.items()})
+    settled = {"DIRECT", "REJECT", "REJECT-DROP", "PASS"}
+    while dependencies:
+        ready = {name for name, members in dependencies.items() if set(members) <= settled}
+        if not ready:
+            raise ValueError("Guarded profile has unresolved proxy references")
+        settled.update(ready)
+        dependencies = {name: members for name, members in dependencies.items() if name not in ready}
+    for expiry in (*node_until.values(), *(v for row in group_until.values() for v in row.values())):
+        if type(expiry) is not int or not 0 < expiry < 2**53:
+            raise ValueError("Invalid observed expiry")
+
+    raw = {**profile, "proxies": [], "proxy-groups": [
+        {"name": group["name"], "type": "select",
+         "proxies": ["DIRECT"] if group["name"] == DIRECT_GROUP else ["REJECT"]}
+        for group in profile["proxy-groups"]
+    ]}
+    wire = [profile["proxies"], profile["proxy-groups"], node_until, group_until]
+    raw["x-home-snapshot"] = snapshot_stamp(wire)
+    return raw, wire
+
+
+def guarded_script(snapshots):
+    """Only the native script stores proxy credentials, never its fallback YAML."""
+    if any(stamp != snapshot_stamp(wire) for stamp, wire in snapshots.items()):
+        raise ValueError("Native snapshot marker does not match the payload")
+    script = "\n".join(Path(__file__).with_name(name).read_text()
+                       for name in ("home-managed.js", "guarded-profile.js"))
+    return script + "\nguardedSnapshots = " + json.dumps(
+        snapshots, ensure_ascii=True, separators=(",", ":"), allow_nan=False,
+    ) + ";\n"
+
+
+def guarded_pair(bundle, proxies, observations, domain, geo_origin, now):
+    paths = explicit_paths(proxies)
+    identities = {name: value[1] for name, value in paths.items()}
+    ordinary, fresh, businesses = qualified_deadlines(
+        identities, [Observation(**item) for item in observations["records"]], now,
+        census_outage=observations["outage"],
+    )
+    ordinary = {name: expiry for name, expiry in ordinary.items()
+                if all(hop["name"] in ordinary for hop in paths[name][0])}
+    nodes = [node for node in proxies if node["name"] in ordinary]
+    fresh_nodes = set(ordinary) & set(fresh)
+    latency = observations.get("latencies", {})
+    preferred = sorted((name for name in fresh_nodes if identities[name] in latency),
+                       key=lambda name: (latency[identities[name]], name))
+    speeds = observations["speed"]
+    download = []
+    for name in fresh_nodes:
+        speed = speeds.get(identities[name])
+        if speed and speed["valid"] and 0 <= now - speed["observed_at"] < 48 * HOUR:
+            band = speed.get("band")
+            if band is None:
+                band = speed_band(speed["payload_bytes"] / speed["duration"])
+            download.append((speed.get("target", 0), band, name,
+                             min(fresh[name], speed["observed_at"] + 48 * HOUR)))
+    download.sort(key=lambda row: (row[0], -row[1], row[2]))
+    if len(download) > 5:
+        target, band = download[4][:2]
+        download = [row for row in download if (row[0], -row[1]) <= (target, -band)]
+    config = rendered_profile(candidate(bundle, nodes, {}, (), domain, geo_origin), preferred)
+    service_deadlines = {}
+    health = next(group for group in config["proxy-groups"] if group["name"] == DEFAULT)
+    for group in config["proxy-groups"]:
+        name = group["name"]
+        if name in AI_SERVICE:
+            members = {node: expiry for node, expiry in businesses[AI_SERVICE[name]].items()
+                       if node in ordinary}
+            group["proxies"] = sorted(members) or ["REJECT"]
+            service_deadlines[name] = members
+        elif name in {TELEGRAM_GROUP, DOWNLOAD_GROUP}:
+            service_deadlines[name] = {node: expiry for _, _, node, expiry in download}
+            group["type"] = "fallback"
+            group.update({key: health[key] for key in ("url", "interval", "lazy")})
+            group["proxies"] = [*service_deadlines[name], DEFAULT]
+        elif name == PREFERRED:
+            service_deadlines[name] = {node: fresh[node] for node in preferred}
+    return {
+        kind: guarded_template(profile, ordinary, service_deadlines)
+        for kind, profile in derive_profiles(config, ROOT_DNS).items()
+    }
+
+
 def epoch_ms():
     return time_ns() // 1_000_000
+
+
+def guarded_at(raw, wire, stamp):
+    """Independent native readback oracle for one point in the request window."""
+    proxies, groups, node_until, group_until = wire
+    active = {node["name"] for node in proxies if node_until[node["name"]] > stamp}
+    while True:
+        new = active - {node["name"] for node in proxies
+                        if node.get("dialer-proxy") and node["dialer-proxy"] not in active}
+        if new == active:
+            break
+        active = new
+    result = []
+    for group in groups:
+        expiry = group_until.get(group["name"], {})
+        names = [name for name in group["proxies"] if (name not in node_until or name in active)
+                 and (name not in expiry or expiry[name] > stamp)]
+        result.append({**group, "proxies": names or ["REJECT"]})
+    while True:
+        rejected = {group["name"] for group in result if group["proxies"] == ["REJECT"]}
+        changed = False
+        for group in result:
+            names = [name for name in group["proxies"] if name not in rejected] or ["REJECT"]
+            changed |= names != group["proxies"]
+            group["proxies"] = names
+        if not changed:
+            break
+    return {**{key: value for key, value in raw.items() if key != "x-home-snapshot"},
+            "proxies": [node for node in proxies if node["name"] in active], "proxy-groups": result}
+
+
+def guarded_readback(origin, share, raw, wire):
+    started = epoch_ms()
+    payload = request(origin + share, update_hours=UPDATE_HOURS)
+    finished = epoch_ms()
+    deadlines = set(wire[2].values()) | {value for entries in wire[3].values() for value in entries.values()}
+    stamps = {started, *(deadline for deadline in deadlines if started < deadline <= finished)}
+    document = yaml.safe_load(payload)
+    if finished < started or not any(document == guarded_at(raw, wire, stamp) for stamp in stamps):
+        raise RuntimeError("Native guarded subscription differs from verified observations")
+    return payload
 
 
 def verify_active(members, expires, started, finished):
@@ -531,33 +767,336 @@ def restore_pending(key, journal, targets, get_shares, origin, settled_digest=No
         raise RuntimeError("Native subscriptions changed during rollback")
     for kind, share in shares.items():
         native_readback(origin, share["url"], yaml.safe_load(records[kind]["before"]))
+    if get_shares() != shares or any(
+        not template_matches(name, records[kind]["before"]) for kind, name in targets.items()
+    ):
+        raise RuntimeError("Native subscriptions changed during rollback readback")
     journal.unlink()
     sync_directory(journal.parent)
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", nargs="?", choices=("publish", "recover", "pending-digest"), default="publish")
+    parser.add_argument("action", nargs="?", choices=("publish", "recover", "pending-digest", "guarded-preview",
+                                                     "guarded-bindings", "guarded-publish", "guarded-recover"),
+                        default="publish")
     parser.add_argument("--config", type=Path, default=Path("/run/publisher/config.json"))
     parser.add_argument("--settled-digest")
+    parser.add_argument("--refresh", action="store_true")
     options = parser.parse_args()
     os.umask(0o077)
-    if options.settled_digest and options.action != "recover":
-        parser.error("--settled-digest is only valid for recover")
+    if options.settled_digest and options.action not in {"recover", "guarded-recover"}:
+        parser.error("--settled-digest is only valid for recovery")
+    if options.refresh and options.action != "guarded-recover":
+        parser.error("--refresh is only valid for guarded recovery")
     if options.action == "pending-digest":
         print(hashlib.sha256((HOME / "pending-release.json").read_bytes()).hexdigest())
         return
     args = load_configuration(options.config)
+    if options.action == "guarded-preview":
+        with (HOME / ".publish.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            preview(args)
+        return
     key = Path("/run/publisher/maintenance.key").read_text().strip()
     if not key:
         raise RuntimeError("Maintenance key is empty")
     with (HOME / ".publish.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        run(args, key, recover_only=options.action == "recover", settled_digest=options.settled_digest)
+        if options.action == "guarded-bindings":
+            register_guarded_bindings(args.verify_origin, key)
+        elif options.action in {"guarded-publish", "guarded-recover"}:
+            run_guarded(args, key, recover=options.action == "guarded-recover",
+                        settled_digest=options.settled_digest, refresh=options.refresh)
+        else:
+            run(args, key, recover_only=options.action == "recover", settled_digest=options.settled_digest)
+
+
+def enabled_airports():
+    with closing(sqlite3.connect(DB.as_uri() + "?mode=ro", uri=True, timeout=10)) as db:
+        airports = []
+        for source in SOURCES:
+            rows = db.execute("SELECT id FROM airports WHERE name=? AND enabled=1", (source,)).fetchall()
+            if len(rows) != 1:
+                raise RuntimeError(f"Expected exactly one enabled source: {source}")
+            airports.append(rows[0][0])
+        return airports
+
+
+def known_legacy_script(script):
+    managed = Path(__file__).with_name("home-managed.js").read_text()
+    return script == managed or digest_text(script) == ORIGINAL_SCRIPT_DIGEST
+
+
+def register_guarded_bindings(origin, key):
+    if any((HOME / name).exists() for name in ("pending-release.json", "guarded-release.json")):
+        raise RuntimeError("Binding capture is only for settled legacy shares")
+    script_id, script = managed_script(key)
+    if not script_id or not known_legacy_script(script):
+        raise RuntimeError("Native script is not a known legacy renderer")
+    airports = enabled_airports()
+    targets = {kind: PREFIX + kind + ".yaml" for kind in ROOTS}
+
+    def read_roots():
+        return {kind: read_subscription(PREFIX + kind, target, airports, script_id)
+                for kind, target in targets.items()}
+
+    roots = read_roots()
+    registered = json.loads((HOME / "shares.json").read_bytes())
+    if (set(registered) != set(targets) or any(
+            not share or registered[kind] not in (share, share["url"]) for kind, share in roots.items())):
+        raise RuntimeError("Legacy share URLs do not match the native roots")
+    before = {kind: template_path(target).read_text() for kind, target in targets.items()}
+    for kind, share in roots.items():
+        native_readback(origin, share["url"], yaml.safe_load(before[kind]))
+    if (read_roots() != roots or managed_script(key) != (script_id, script) or
+            any(template_path(target).read_text() != before[kind] for kind, target in targets.items())):
+        raise RuntimeError("Legacy native bindings changed during capture")
+    write_state(HOME / "guarded-bindings.json", roots)
+
+
+def prepare_inventory(airports):
+    raw_name = PREFIX + "inventory"
+    raw_template = raw_name + ".yaml"
+    raw_share = read_subscription(raw_name, raw_template, airports, private=True)
+    if not raw_share or not template_path(raw_template).is_file():
+        raise RuntimeError("Existing restricted native inventory is required")
+    members = snapshot()
+    inventory = yaml.safe_load(request(API + raw_share["url"]))["proxies"] or []
+    refreshed = snapshot()
+    if native_inventory(members) != native_inventory(refreshed):
+        raise RuntimeError("Source changed during native inventory read")
+    registry_path = HOME / "numbering.json"
+    registry = json.loads(registry_path.read_bytes()) if registry_path.exists() else {"D": {}, "L": {}}
+    originals = original_proxies(refreshed)
+    if native_inventory(refreshed) != native_inventory(snapshot()):
+        raise RuntimeError("Source changed during original proxy field verification")
+    return managed_proxies(inventory, refreshed, originals, registry), registry, native_inventory(refreshed)
+
+
+def rule_snapshot(staging):
+    with (RULES / ".publish.lock").open("rb") as rule_lock:
+        fcntl.flock(rule_lock, fcntl.LOCK_SH)
+        rule_dir = (RULES / "current").resolve(strict=True)
+        bundle = yaml.safe_load((rule_dir / "rules.yaml").read_bytes())
+        manifest = json.loads((rule_dir / "manifest.json").read_bytes())
+        if manifest["version"] != rule_dir.name or not set(GEO.values()) <= set(manifest["files"]):
+            raise RuntimeError("Invalid current rule batch manifest")
+        for filename in GEO.values():
+            source = rule_dir / "public" / filename
+            if not source.is_file() or source.is_symlink() or not source.stat().st_size:
+                raise RuntimeError("Missing or empty Geo input")
+            copyfile(source, staging / filename)
+    return bundle, rule_dir.name
+
+
+def preview(args):
+    if (HOME / "pending-release.json").exists():
+        raise RuntimeError("Settle the pending native release before guarded preview")
+    return build_preview(args)
+
+
+def build_preview(args):
+    if args.probes is None:
+        raise RuntimeError("Guarded preview requires private probe configuration")
+    (proxies, _, _, aliases), registry, source_state = prepare_inventory(enabled_airports())
+    path = HOME / "guarded-observations.json"
+    previous = json.loads(path.read_bytes()) if path.exists() else {}
+    stamp = snapshot_stamp(args.probes)
+    if previous.get("probe_settings") != stamp:
+        previous = {}
+    round_record = collect_round(proxies, args.probes, previous)
+    members = snapshot()
+    if native_inventory(members) != source_state:
+        raise RuntimeError("Source changed during guarded observation; candidate not replaced")
+    round_record["probe_settings"] = stamp
+    with TemporaryDirectory(dir=SPOOL, prefix="run-") as temporary:
+        staging = Path(temporary)
+        bundle, batch = rule_snapshot(staging)
+        native_ai = native_ai_observations(proxies, aliases, members, datetime.now(UTC))
+        eligibility = {**round_record, "records": [*round_record["records"], *(asdict(o) for o in native_ai)]}
+        configs = guarded_pair(bundle, proxies, eligibility, args.domain, args.geo_origin, epoch_ms())
+        snapshots = {}
+        for kind, (raw, wire) in configs.items():
+            snapshots[raw["x-home-snapshot"]] = wire
+            check_core(staging, kind, "guarded-raw", dump_profile(raw).encode())
+            rendered = guarded_at(raw, wire, epoch_ms())
+            check_core(staging, kind, "guarded-candidate", dump_profile(rendered).encode())
+    write_state(path, round_record)
+    candidate = {
+        "batch": batch, "round": round_record["round"], "outage": round_record["outage"],
+        "inventory": snapshot_stamp(sorted(source_state)), "registry": registry,
+        "templates": {kind: raw for kind, (raw, _) in configs.items()},
+        "snapshots": snapshots,
+    }
+    write_state(HOME / "guarded-preview.json", candidate)
+    print("private guarded preview", batch, "outage", round_record["outage"],
+          "healthy nodes", len(next(iter(configs.values()))[1][0]),
+          "formal download samples", sum(row["valid"] for row in round_record["speed"].values()))
+    return candidate
+
+
+def verify_guarded_baseline(pending, targets, current_script):
+    candidate = pending["candidate"]
+    if digest_text(current_script) not in {
+            pending["script_before"], digest_text(guarded_script(candidate["snapshots"]))}:
+        raise RuntimeError("Unexpected native script edit during guarded publication")
+    before = {}
+    for kind, target in targets.items():
+        current = template_path(target).read_text()
+        before[kind] = digest_text(current)
+        desired = dump_profile(candidate["templates"][kind])
+        if before[kind] != pending["before"][kind] and not template_matches(target, desired):
+            raise RuntimeError("Unexpected native template edit during guarded publication")
+    return before
+
+
+def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False):
+    """Advance a guarded pair without replaying an earlier generation's eligibility."""
+    journal = HOME / "pending-release.json"
+    if journal.exists() != recover:
+        raise RuntimeError("Guarded release must either start clean or explicitly recover its pending transaction")
+    targets = {kind: PREFIX + kind + ".yaml" for kind in ROOTS}
+    airports = enabled_airports()
+    script_id, initial_script = managed_script(key)
+    if not script_id:
+        raise RuntimeError("Native managed script ID is missing")
+
+    def roots():
+        shares = {kind: read_subscription(PREFIX + kind, target, airports, script_id, guarded=True)
+                  for kind, target in targets.items()}
+        if not all(shares.values()):
+            raise RuntimeError("Existing protected native shares are required")
+        return shares
+
+    shares = roots()
+    if refresh and not recover:
+        raise RuntimeError("Guarded refresh requires a pending recovery")
+    if recover:
+        data = journal.read_bytes()
+        pending = json.loads(data)
+        if pending.get("version") != 4 or pending["shares"] != shares:
+            raise RuntimeError("Pending guarded transaction has a different native identity")
+        if pending.get("in_flight") and hashlib.sha256(data).hexdigest() != settled_digest:
+            raise RuntimeError("Unconfirmed native write; pending guarded release retained")
+        if not pending.get("in_flight") and settled_digest:
+            raise RuntimeError("No unconfirmed guarded write matches this recovery request")
+        if refresh:
+            before = verify_guarded_baseline(pending, targets, initial_script)
+            candidate = build_preview(args)
+            if (roots() != shares or managed_script(key) != (script_id, initial_script)
+                    or before != verify_guarded_baseline(pending, targets, initial_script)):
+                raise RuntimeError("Native changes occurred during guarded recovery observation")
+            pending = {"version": 4, "shares": shares, "candidate": candidate, "before": before,
+                       "script_before": digest_text(initial_script)}
+    else:
+        release = HOME / "guarded-release.json"
+        if release.exists():
+            if json.loads(release.read_bytes())["script"] != digest_text(initial_script):
+                raise RuntimeError("Native script differs from the verified guarded release")
+        elif not known_legacy_script(initial_script):
+            raise RuntimeError("Native script is not a known legacy renderer")
+        published = HOME / "shares.json"
+        captured = HOME / "guarded-bindings.json"
+        if not published.is_file():
+            raise RuntimeError("Previously registered shares are required")
+        registered = json.loads(published.read_bytes())
+        if registered != shares and (registered != {kind: share["url"] for kind, share in shares.items()}
+                or not captured.is_file() or json.loads(captured.read_bytes()) != shares):
+            raise RuntimeError("Guarded native identities must match the previously registered shares")
+        artifact = HOME / "guarded-preview.json"
+        if not artifact.is_file():
+            raise RuntimeError("No verified private guarded preview")
+        pending = {"version": 4, "shares": shares, "candidate": json.loads(artifact.read_bytes()),
+                   "before": {kind: digest_text(template_path(target).read_text())
+                              for kind, target in targets.items()},
+                   "script_before": digest_text(initial_script)}
+    candidate = pending["candidate"]
+    if set(candidate["templates"]) != set(targets):
+        raise RuntimeError("Guarded preview differs from the two supported targets")
+    snapshots = candidate["snapshots"]
+    script = guarded_script(snapshots)
+    script_digest = digest_text(script)
+    if set(snapshots) != {raw["x-home-snapshot"] for raw in candidate["templates"].values()}:
+        raise RuntimeError("Guarded preview has unrelated snapshot payloads")
+
+    def verify_inventory():
+        if snapshot_stamp(sorted(native_inventory(snapshot()))) != candidate["inventory"]:
+            raise RuntimeError("Native node inventory changed after guarded preview")
+
+    def preflight(staging):
+        _, batch = rule_snapshot(staging)
+        if batch != candidate["batch"]:
+            raise RuntimeError("Rule batch changed after guarded preview")
+        for kind, raw in candidate["templates"].items():
+            wire = snapshots[raw["x-home-snapshot"]]
+            profile = guarded_at(raw, wire, epoch_ms())
+            # Independently reconstruct and verify the safe base and the wire in state.
+            original = {**profile, "proxies": wire[0], "proxy-groups": wire[1]}
+            if guarded_template(original, wire[2], wire[3]) != (raw, wire):
+                raise RuntimeError("Guarded template is not a verified safe base")
+            check_core(staging, kind, "guarded-preflight", dump_profile(profile).encode())
+
+    def apply_step(name, operation, confirmed):
+        pending["in_flight"] = name
+        write_state(journal, pending)
+        operation()
+        if roots() != shares or not confirmed():
+            raise RuntimeError("Guarded native write could not be confirmed")
+        pending.pop("in_flight")
+        write_state(journal, pending)
+
+    verify_inventory()
+    with TemporaryDirectory(dir=SPOOL, prefix="run-") as temp:
+        staging = Path(temp)
+        preflight(staging)
+        if managed_script(key) != (script_id, initial_script) or roots() != shares:
+            raise RuntimeError("Guarded native identity changed before publication")
+        verify_guarded_baseline(pending, targets, initial_script)
+        pending.pop("in_flight", None)
+        write_state(journal, pending)
+        # Both new fallback templates are safe without the new script; apply the shared script last.
+        for kind, target in targets.items():
+            desired = dump_profile(candidate["templates"][kind])
+            if not template_matches(target, desired):
+                if digest_text(template_path(target).read_text()) != pending["before"][kind]:
+                    raise RuntimeError("Concurrent native template edit during guarded publication")
+                apply_step(kind, partial(template, key, target, desired, exists=True),
+                           partial(template_matches, target, desired))
+        verify_inventory()
+        script_actual = managed_script(key)
+        if script_actual != (script_id, script):
+            if script_actual != (script_id, initial_script):
+                raise RuntimeError("Concurrent native script edit during guarded publication")
+            apply_step("script", lambda: api(key, "script/update", body={"id": script_id, "name": PREFIX + "managed",
+                       "version": script_digest, "content": script}), lambda: managed_script(key) == (script_id, script))
+        for kind, raw in candidate["templates"].items():
+            profile = guarded_readback(args.verify_origin, shares[kind]["url"], raw,
+                                       snapshots[raw["x-home-snapshot"]])
+            check_core(staging, kind, "guarded-native", profile)
+        verify_inventory()
+        if (roots() != shares or managed_script(key) != (script_id, script) or any(
+                not template_matches(target, dump_profile(candidate["templates"][kind]))
+                for kind, target in targets.items())):
+            raise RuntimeError("Guarded native state drifted during readback")
+        write_state(HOME / "numbering.json", candidate["registry"])
+        write_state(HOME / "shares.json", shares)
+        write_state(HOME / "guarded-release.json", {"round": candidate["round"], "batch": candidate["batch"],
+                                                   "script": script_digest})
+        (HOME / "guarded-bindings.json").unlink(missing_ok=True)
+        journal.unlink()
+        sync_directory(journal.parent)
+    print("verified guarded native publication", candidate["batch"])
+
+
+def digest_text(text):
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 def run(args, key, recover_only=False, settled_digest=None):
     journal = HOME / "pending-release.json"
+    if (HOME / "guarded-release.json").exists():
+        raise RuntimeError("The verified native release must use the guarded publisher")
     if journal.exists():
         pending = json.loads(journal.read_bytes())
         if pending.get("version") != 3:
@@ -567,13 +1106,7 @@ def run(args, key, recover_only=False, settled_digest=None):
     elif recover_only:
         raise RuntimeError("No pending release to recover")
     targets = {kind: PREFIX + kind + ".yaml" for kind in ROOTS}
-    with closing(sqlite3.connect(DB.as_uri() + "?mode=ro", uri=True, timeout=10)) as db:
-        airports = []
-        for source in SOURCES:
-            rows = db.execute("SELECT id FROM airports WHERE name=? AND enabled=1", (source,)).fetchall()
-            if len(rows) != 1:
-                raise RuntimeError(f"Expected exactly one enabled source: {source}")
-            airports.append(rows[0][0])
+    airports = enabled_airports()
     script_id = ensure_script(key)
     if not script_id:
         raise RuntimeError("Native managed script ID is missing")
@@ -592,44 +1125,16 @@ def run(args, key, recover_only=False, settled_digest=None):
     if recover_only:
         return
     root_shares = get_shares()
-    raw_name = PREFIX + "inventory"
-    raw_template = raw_name + ".yaml"
-    raw_share = read_subscription(raw_name, raw_template, airports, private=True)
-    if not raw_share or not template_path(raw_template).is_file():
-        raise RuntimeError("Existing restricted native inventory is required")
-    members = snapshot()
-    inventory = yaml.safe_load(request(API + raw_share["url"]))["proxies"] or []
-    refreshed = snapshot()
-    if native_inventory(members) != native_inventory(refreshed):
-        raise RuntimeError("Source changed during native inventory read")
-
-    registry_path = HOME / "numbering.json"
-    registry = json.loads(registry_path.read_bytes()) if registry_path.exists() else {"D": {}, "L": {}}
-    originals = original_proxies(refreshed)
-    if native_inventory(refreshed) != native_inventory(snapshot()):
-        raise RuntimeError("Source changed during original proxy field verification")
-    proxies, preferred, telegram, unlock_observations = managed_proxies(inventory, refreshed, originals, registry)
+    (proxies, preferred, telegram, _), registry, _ = prepare_inventory(airports)
     with TemporaryDirectory(dir=SPOOL, prefix="run-") as temporary:
         staging = Path(temporary)
-        with (RULES / ".publish.lock").open("rb") as rule_lock:
-            fcntl.flock(rule_lock, fcntl.LOCK_SH)
-            rule_dir = (RULES / "current").resolve(strict=True)
-            bundle = yaml.safe_load((rule_dir / "rules.yaml").read_bytes())
-            manifest = json.loads((rule_dir / "manifest.json").read_bytes())
-            if manifest["version"] != rule_dir.name or not set(GEO.values()) <= set(manifest["files"]):
-                raise RuntimeError("Invalid current rule batch manifest")
-            for filename in GEO.values():
-                source = rule_dir / "public" / filename
-                if not source.is_file() or source.is_symlink() or not source.stat().st_size:
-                    raise RuntimeError("Missing or empty Geo input")
-                copyfile(source, staging / filename)
+        bundle, batch = rule_snapshot(staging)
         configs = derive_profiles(candidate(bundle, proxies, preferred, telegram, args.domain, args.geo_origin),
                                  ROOT_DNS)
-        write_state(registry_path, registry)
+        write_state(HOME / "numbering.json", registry)
         publish_profiles(args.verify_origin, key, root_shares, get_shares, targets, configs, staging, journal)
-    print("verified", rule_dir.name, "nodes", dict(Counter(p["name"][0] for p in proxies)),
-          "preferred", len(preferred), "Telegram candidates", len(telegram),
-          "recent unlock observations (not egress eligibility)", unlock_observations)
+    print("verified", batch, "nodes", dict(Counter(p["name"][0] for p in proxies)),
+          "preferred", len(preferred), "Telegram candidates", len(telegram))
 
 
 def dump_profile(config):

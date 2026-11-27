@@ -1,0 +1,396 @@
+"""Network evidence for the exact effective proxies in the native inventory."""
+
+import hashlib
+import http.client
+import json
+import re
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import asdict, dataclass
+from math import frexp
+from os import dup
+from socket import SHUT_RDWR, socket
+from statistics import median
+from threading import Event, Timer
+from time import monotonic, time_ns
+from urllib.parse import urlsplit
+
+from qualification import HOUR, Observation
+from source_fetch import core_tunnel
+
+RESERVED = {"DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL"}
+DOWNLOAD_BLOCK = 64 * 1024
+
+
+class ProbeDeadline(TimeoutError):
+    pass
+
+
+class SampleWindowEnded(TimeoutError):
+    pass
+
+
+def epoch_ms():
+    return time_ns() // 1_000_000
+
+
+def explicit_paths(proxies):
+    by_name = {item["name"]: item for item in proxies}
+    if (len(proxies) != len(by_name) or any(
+            not isinstance(name, str) or not name or name in RESERVED or "," in name
+            for name in by_name)):
+        raise ValueError("Invalid explicit proxy inventory")
+    result = {}
+
+    def visit(name, seen):
+        if name in seen or name not in by_name:
+            raise ValueError("Missing or cyclic dialer path")
+        node = by_name[name]
+        dialer = node.get("dialer-proxy")
+        chain, parent = visit(dialer, {*seen, name}) if dialer else ([], None)
+        fields = {key: value for key, value in node.items() if key not in {"name", "dialer-proxy"}}
+        digest = hashlib.sha256(json.dumps([fields, parent], sort_keys=True, allow_nan=False,
+                                           separators=(",", ":")).encode()).hexdigest()
+        return [*chain, node], digest
+
+    for name in by_name:
+        try:
+            result[name] = visit(name, set())
+        except ValueError:
+            # An unusable dialer path is not a candidate, even if an old sample exists.
+            continue
+    return result
+
+
+@contextmanager
+def interrupt_at(transport, deadline, expired):
+    fired = Event()
+
+    def interrupt():
+        fired.set()
+        with suppress(OSError):
+            transport.shutdown(SHUT_RDWR)
+
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise expired()
+    timer = Timer(remaining, interrupt)
+    timer.daemon = True
+    timer.start()
+    try:
+        try:
+            yield
+        except (OSError, http.client.HTTPException) as exc:
+            if fired.is_set():
+                raise expired() from exc
+            raise
+    finally:
+        timer.cancel()
+        timer.join()
+    if fired.is_set():
+        raise expired()
+
+
+@contextmanager
+def response(url, port, timeout, tls=None, extra_headers=None, *, window_seconds=None):
+    address = urlsplit(url)
+    if (address.scheme != "https" or not address.hostname or address.username is not None
+            or address.fragment or not 0 < timeout <= 60):
+        raise ValueError("Invalid HTTPS probe")
+    path = (address.path or "/") + (f"?{address.query}" if address.query else "")
+    conn = http.client.HTTPSConnection("127.0.0.1" if port else address.hostname,
+                                       port or address.port, timeout=timeout, context=tls)
+    if port:
+        conn.set_tunnel(address.hostname, address.port or 443)
+    deadline = monotonic() + timeout
+    with ExitStack() as stack:
+        stack.callback(conn.close)
+        try:
+            conn.connect()
+        except TimeoutError as exc:
+            raise ProbeDeadline() from exc
+        # http.client can close its socket reference as soon as it sees Connection: close.
+        transport = stack.enter_context(socket(fileno=dup(conn.sock.fileno())))
+        if window_seconds is not None:
+            conn.sock.settimeout(max(timeout, window_seconds + 1))
+        with interrupt_at(transport, deadline, ProbeDeadline):
+            conn.request("GET", path, headers={"Host": address.netloc, "Accept-Encoding": "identity",
+                                               "Cache-Control": "no-cache", **(extra_headers or {})})
+            received = stack.enter_context(conn.getresponse())
+        if window_seconds is None:
+            with interrupt_at(transport, deadline, ProbeDeadline):
+                yield received
+        else:
+            with interrupt_at(transport, monotonic() + window_seconds, SampleWindowEnded):
+                yield received
+
+
+def small_probe(url, port, timeout):
+    start = monotonic()
+    with response(url, port, timeout) as message:
+        return message.status, monotonic() - start
+
+
+@dataclass(frozen=True)
+class Throughput:
+    payload_bytes: int
+    duration: float
+    valid: bool
+    reason: str = ""
+
+
+def validate_download(size, digest, timeout, minimum_seconds, window_seconds, block_sha256, minimum_bytes):
+    def sha256(text):
+        return isinstance(text, str) and re.fullmatch(r"[a-f0-9]{64}", text)
+
+    if type(size) is not int or not 0 < size <= 128 * 1024 * 1024 or not 0 < timeout <= 60:
+        raise ValueError("Invalid download sample contract")
+    if window_seconds is None:
+        if (not sha256(digest) or minimum_seconds is None or not 0 < minimum_seconds < timeout
+                or block_sha256 is not None or minimum_bytes is not None):
+            raise ValueError("Invalid fixed-size download sample contract")
+    elif (digest is not None or minimum_seconds is not None or not 0 < window_seconds <= 30
+          or size % DOWNLOAD_BLOCK or type(minimum_bytes) is not int
+          or not DOWNLOAD_BLOCK <= minimum_bytes <= size - DOWNLOAD_BLOCK or minimum_bytes % DOWNLOAD_BLOCK
+          or not isinstance(block_sha256, (list, tuple)) or len(block_sha256) != size // DOWNLOAD_BLOCK
+          or not all(sha256(block) for block in block_sha256)):
+        raise ValueError("Invalid download sample contract")
+
+
+def measure_download(url, port, timeout, size, digest=None, minimum_seconds=None, tls=None, *,
+                     file_size=None, window_seconds=None, block_sha256=None, minimum_bytes=None):
+    """Compare only payload authenticated within the declared measurement contract."""
+    validate_download(size, digest, timeout, minimum_seconds, window_seconds, block_sha256, minimum_bytes)
+    if file_size is not None and (type(file_size) is not int or file_size < size):
+        raise ValueError("Invalid download object size")
+    expected_range = f"bytes 0-{size - 1}/{file_size}" if file_size else None
+    headers = {"Range": f"bytes=0-{size - 1}"} if expected_range else {}
+    options = {"window_seconds": window_seconds} if window_seconds is not None else {}
+    start = None
+    actual = verified = 0
+    reason = ""
+    try:
+        with response(url, port, timeout, tls, headers, **options) as message:
+            if (message.status != (206 if expected_range else 200) or message.length != size or
+                    message.getheader("Content-Range") != expected_range or
+                    message.getheader("Content-Encoding", "identity").lower() != "identity" or
+                    message.getheader("Transfer-Encoding")):
+                reason = "unexpected_response"
+                return Throughput(0, 0.0, False, reason)
+            start = monotonic()
+            body_deadline = start + window_seconds if window_seconds is not None else None
+            hasher = hashlib.sha256()
+            while actual < size:
+                limit = DOWNLOAD_BLOCK - actual % DOWNLOAD_BLOCK if block_sha256 else DOWNLOAD_BLOCK
+                data = message.read1(min(limit, size - actual))
+                if body_deadline is not None and monotonic() >= body_deadline:
+                    raise SampleWindowEnded()
+                if not data:
+                    break
+                hasher.update(data)
+                actual += len(data)
+                if block_sha256 and actual % DOWNLOAD_BLOCK == 0:
+                    if hasher.hexdigest() != block_sha256[verified // DOWNLOAD_BLOCK]:
+                        reason = "wrong_payload"
+                        break
+                    verified = actual
+                    hasher = hashlib.sha256()
+            if not block_sha256:
+                duration = monotonic() - start
+                reason = ("incomplete_payload" if actual != size
+                          else "wrong_payload" if hasher.hexdigest() != digest
+                          else "measurement_window_too_short" if duration < minimum_seconds else "")
+                return Throughput(actual, duration, not reason, reason)
+    except SampleWindowEnded:
+        if not reason and verified < size:
+            reason = "window_completed" if verified >= minimum_bytes else "measurement_bytes_too_small"
+            return Throughput(verified, window_seconds, reason == "window_completed", reason)
+    except (OSError, http.client.HTTPException) as exc:
+        reason = ("response_timeout" if start is None and isinstance(exc, TimeoutError)
+                  else "response_failure" if start is None else "transport_failure")
+    if not reason:
+        reason = "byte_cap_reached" if verified == size else "incomplete_payload"
+    return Throughput(verified if block_sha256 else actual, 0.0 if start is None else monotonic() - start,
+                      False, reason)
+
+
+def health_probe(targets, port, timeout):
+    """Return actual reachability only where a known response was verified."""
+    results = []
+    for target in targets:
+        try:
+            status, duration = small_probe(target, port, timeout)
+        except (OSError, http.client.HTTPException):
+            results.append(("failed", None))
+        else:
+            results.append(("success" if status == 204 else "unknown", duration))
+    if any(state == "success" for state, _ in results):
+        if results[0][0] != "success":
+            return "success", None
+        samples = [results[0][1]]
+        for _ in range(2):
+            try:
+                status, duration = small_probe(targets[0], port, timeout)
+            except (OSError, http.client.HTTPException):
+                break
+            if status != 204:
+                break
+            samples.append(duration)
+        return "success", median(samples)
+    return ("failed" if results and all(state == "failed" for state, _ in results) else "unknown"), None
+
+
+def collect_node(name, path, identity, settings, started):
+    """One ephemeral loopback listener per effective route, with no fallback."""
+    with core_tunnel({"proxies": path, "rules": [f"MATCH,{name}"],
+                      "ipv6": False, "hosts": {}}) as port:
+        health, latency = health_probe(settings["health"], port, settings["timeout"])
+        return [Observation(identity, "health", started, epoch_ms(), health)], latency
+
+
+def control_healthy(settings):
+    try:
+        return all(small_probe(url, None, settings["timeout"])[0] == 204
+                   for url in settings["health"])
+    except (OSError, http.client.HTTPException):
+        return False
+
+
+def collect_round(proxies, settings, prior):
+    """Produce one atomic evidence record. Failed controls invalidate the round."""
+    paths = explicit_paths(proxies)
+    started = epoch_ms()
+    ended = started
+    record = {"version": 1, "round": started, "outage": True,
+              "records": [item for item in prior.get("records", [])
+                          if item["metric"] == "health" and started - 24 * HOUR <= item["observed_at"] <= started],
+              "speed": {key: value for key, value in prior.get("speed", {}).items()
+                        if started - 48 * HOUR <= value["observed_at"] <= started}}
+    first = []
+    latencies = {}
+    if control_healthy(settings):
+        def one(item):
+            name, (path, identity) = item
+            try:
+                return name, collect_node(name, path, identity, settings, started)
+            except (RuntimeError, OSError, http.client.HTTPException):
+                return name, ([Observation(identity, "health", started, epoch_ms(), "unknown")], None)
+
+        with ThreadPoolExecutor(max_workers=settings["concurrency"]) as executor:
+            for name, (observations, latency) in executor.map(one, sorted(paths.items())):
+                first.extend(observations)
+                if latency is not None:
+                    latencies[name] = latency
+        ended = epoch_ms()
+    if not first or not control_healthy(settings):
+        return record
+    reachable = {item.identity for item in first if item.metric == "health" and item.result == "success"}
+    if not reachable and all(item.result != "failed" for item in first):
+        return record
+    record["outage"] = False
+    record["records"].extend(asdict(item) for item in first)
+    speed = settings.get("speed")
+    if speed and reachable:
+        sample_speed(paths, reachable, speed, record["speed"])
+    record["latencies"] = {paths[name][1]: value for name, value in latencies.items()}
+    record["census_completed"] = ended
+    return record
+
+
+def sample_speed(paths, reachable, settings, previous):
+    # Rotate attempts independently of whether they produced an eligible result.
+    by_identity = {identity: (name, path) for name, (path, identity) in sorted(paths.items())
+                   if identity in reachable}
+    order = sorted(by_identity, key=lambda identity: (
+        previous.get(identity, {}).get("observed_at", 0),
+        previous.get(identity, {}).get("valid_at", 0), identity,
+    ))
+    budget = settings["budget"] // settings["size"]
+    selected = order[:min(settings["count"], budget)]
+    sources = [settings, *settings.get("backups", ())]
+    attempts = {}
+
+    def measure(identity, source):
+        name, path = by_identity[identity]
+        try:
+            with core_tunnel({"proxies": path, "rules": [f"MATCH,{name}"], "ipv6": False}) as port:
+                return measure_download(source["url"], port, settings["timeout"], settings["size"],
+                                        source.get("sha256"), settings.get("minimum_seconds"),
+                                        window_seconds=settings.get("window_seconds"),
+                                        minimum_bytes=settings.get("minimum_bytes"),
+                                        block_sha256=source.get("block_sha256"),
+                                        file_size=source.get("file_size"))
+        except (RuntimeError, OSError, http.client.HTTPException):
+            return Throughput(0, 0.0, False, "transport_failure")
+
+    for target, source in enumerate(sources):
+        for identity in selected:
+            if budget == 0:
+                break
+            history = attempts.setdefault(identity, [])
+            if history and (history[-1][1].valid or history[-1][1].reason in
+                            {"measurement_window_too_short", "byte_cap_reached"}):
+                continue
+            budget -= 1
+            history.append((target, measure(identity, source), epoch_ms()))
+
+    for identity, history in attempts.items():
+        target, result, observed = history[-1]
+        before = previous.get(identity, {})
+        comparable = (before.get("target", 0) == target
+                      and 0 <= observed - before.get("valid_at", 0) < 48 * HOUR)
+        previous_band = before.get("band") if comparable else None
+        prior_rate = before.get("valid_rate") if comparable else None
+        rate = result.payload_bytes / result.duration if result.valid else None
+        # A dip lowers the selection band immediately; a rise needs two comparable samples.
+        band = speed_band(min(rate, prior_rate or rate), previous_band) if rate else previous_band
+        previous[identity] = {**asdict(result), "observed_at": observed, "target": target,
+                              "valid_at": observed if result.valid else before.get("valid_at", 0) if comparable else 0,
+                              "valid_rate": rate or prior_rate, "band": band,
+                              "attempts": [sample.reason for _, sample, _ in history]}
+
+
+def speed_band(rate, previous=None):
+    # Coarse fixed bands do not turn small measurement fluctuations into switches.
+    if previous is not None and 0.9 * 2**(previous - 1) <= rate < 1.1 * 2**previous:
+        return previous
+    return frexp(rate)[1]
+
+
+def validate_settings(settings):
+    def url(value, label):
+        address = urlsplit(value)
+        if address.scheme != "https" or not address.hostname or address.username or address.fragment:
+            raise ValueError(f"Invalid {label} HTTPS endpoint")
+        return address.hostname
+
+    if not isinstance(settings, dict) or not {"health", "timeout", "concurrency"} <= set(settings):
+        raise ValueError("Missing health probe settings")
+    if set(settings) - {"health", "timeout", "concurrency", "speed"}:
+        raise ValueError("Unknown probe settings")
+    if (type(settings["concurrency"]) is not int or not 1 <= settings["concurrency"] <= 12
+            or not 1 <= settings["timeout"] <= 30):
+        raise ValueError("Invalid probe limits")
+    if len(settings["health"]) != 2 or len({url(x, "health") for x in settings["health"]}) != 2:
+        raise ValueError("Health controls require two independent hosts")
+    if "speed" in settings:
+        speed = settings["speed"]
+        if (type(speed["budget"]) is not int or not speed["size"] <= speed["budget"] <= 4 * 1024 ** 3
+                or type(speed["count"]) is not int or not 1 <= speed["count"] <= 120):
+            raise ValueError("Invalid bounded throughput budget")
+        backups = speed.get("backups", [])
+        if (not isinstance(backups, list) or len(backups) > 2 or any(
+                not isinstance(source, dict) or set(source) - {"url", "sha256", "file_size", "block_sha256"}
+                for source in backups)):
+            raise ValueError("Invalid backup download sources")
+        hosts = set()
+        for source in [speed, *backups]:
+            host = url(source["url"], "download")
+            if host in hosts:
+                raise ValueError("Download sources require independent hosts")
+            hosts.add(host)
+            validate_download(speed["size"], source.get("sha256"), speed["timeout"], speed.get("minimum_seconds"),
+                              speed.get("window_seconds"), source.get("block_sha256"), speed.get("minimum_bytes"))
+            if "file_size" in source and (type(source["file_size"]) is not int or source["file_size"] < speed["size"]):
+                raise ValueError("Invalid download object size")
+    return settings

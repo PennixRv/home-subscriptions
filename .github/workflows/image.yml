@@ -29,6 +29,14 @@ jobs:
           docker build --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" --tag home-subscriptions:local .
           python3 smoke_compose.py
+          fixture=$(mktemp -d "$RUNNER_TEMP/probe.XXXXXX")
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
+            -addext subjectAltName=DNS:localhost,IP:127.0.0.1 \
+            -keyout "$fixture/key.pem" -out "$fixture/cert.pem"
+          docker run --rm --network none --entrypoint python3 \
+            --mount "type=bind,src=$fixture,dst=/fixture,readonly" \
+            --mount "type=bind,src=$PWD/smoke_node_probe.py,dst=/app/smoke_node_probe.py,readonly" \
+            home-subscriptions:local -W error::ResourceWarning /app/smoke_node_probe.py /fixture/cert.pem /fixture/key.pem
       - name: Publish release tag
         if: github.ref_type == 'tag' && github.event_name == 'push'
         env:

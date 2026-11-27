@@ -12,9 +12,12 @@ from uuid import uuid4
 PROBE = r"""
 from contextlib import closing
 import fcntl
+import http.client
 from pathlib import Path
+import socket
 import sqlite3
 from tempfile import TemporaryDirectory
+from source_fetch import download_source, source_tunnel
 from validation import GEO, check_core
 
 path = Path("/app-data/db/sublink.db")
@@ -46,6 +49,28 @@ with TemporaryDirectory(dir="/validation", prefix="run-") as work:
     else:
         raise AssertionError("Mihomo accepted an unknown policy group")
 print("Compose validator: accepted the valid profile and rejected an invalid group")
+
+with socket.socket() as forbidden, socket.socket() as failed_proxy:
+    forbidden.bind(("127.0.0.1", 0))
+    forbidden.listen()
+    forbidden.settimeout(0.2)
+    failed_proxy.bind(("127.0.0.1", 0))
+    link = f"vless://12345678-1234-1234-1234-123456789abc@127.0.0.1:{failed_proxy.getsockname()[1]}#fixture"
+    url = f"https://127.0.0.1:{forbidden.getsockname()[1]}/should-not-connect"
+    with source_tunnel(link) as port:
+        try:
+            download_source(url, "", "[]", port)
+        except (OSError, http.client.HTTPException):
+            pass
+        else:
+            raise AssertionError("An unavailable source proxy accepted the request")
+    try:
+        forbidden.accept()[0].close()
+    except TimeoutError:
+        pass
+    else:
+        raise AssertionError("Source request fell back to a direct connection")
+print("Compose publisher: unavailable source proxy did not fall back to direct")
 """
 
 

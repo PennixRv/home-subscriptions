@@ -1,6 +1,6 @@
 import json
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -37,6 +37,45 @@ class RuntimeTest(unittest.TestCase):
             schedule.attempt("2026-01-02T00:35", home, lambda: calls.append("blocked"))
             self.assertEqual(calls, ["first"])
             self.assertEqual(json.loads((home / ".scheduled-slot.json").read_bytes())["status"], "verified")
+
+    def test_guarded_schedule_requires_a_verified_release_and_never_falls_back(self):
+        self.assertEqual(schedule.due_slot(datetime(2026, 1, 1, 16, 4, tzinfo=UTC), guarded=True).isoformat(),
+                         "2026-01-01T18:05:00+08:00")
+        self.assertEqual(schedule.due_slot(datetime(2026, 1, 1, 16, 5, tzinfo=UTC), guarded=True).isoformat(),
+                         "2026-01-02T00:05:00+08:00")
+        with TemporaryDirectory() as temporary, patch.object(publisher, "HOME", Path(temporary)), \
+                patch.object(publisher, "preview", return_value={"outage": False}) as preview, \
+                patch.object(publisher, "run_guarded") as guarded, \
+                patch.object(publisher, "run") as legacy:
+            with self.assertRaisesRegex(RuntimeError, "verified native publication mode"):
+                schedule.publish_cycle("settings", "key", True)
+            preview.assert_not_called()
+            (publisher.HOME / "guarded-release.json").write_text("{}")
+            with self.assertRaisesRegex(RuntimeError, "verified native publication mode"):
+                schedule.publish_cycle("settings", "key", False)
+            self.assertTrue(schedule.publish_cycle("settings", "key", True))
+            preview.assert_called_once_with("settings")
+            guarded.assert_called_once_with("settings", "key")
+            legacy.assert_not_called()
+
+    def test_degraded_slot_retries_without_overriding_pending_native_write(self):
+        start = datetime(2026, 1, 2, 0, 5, tzinfo=schedule.ZONE)
+        with TemporaryDirectory() as temporary:
+            home, visits = Path(temporary), []
+
+            def run(minute, result):
+                schedule.attempt(start.isoformat(), home, lambda: visits.append(minute) or result,
+                                 guarded=True, now=start + timedelta(minutes=minute))
+
+            run(0, False)
+            run(29, False)
+            pending = home / "pending-release.json"
+            pending.touch()
+            run(30, True)
+            pending.unlink()
+            run(31, True)
+            run(61, True)
+            self.assertEqual(visits, [0, 31])
 
     def test_changed_bytes_and_new_worker_cannot_reuse_result(self):
         for change in ("configuration", "geo", "worker"):

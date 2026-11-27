@@ -2,17 +2,22 @@ import json
 import sqlite3
 import subprocess
 import unittest
-from contextlib import closing
+from contextlib import closing, nullcontext
 from copy import deepcopy
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import yaml
 
 import publisher
+import source_fetch
+from node_probe import explicit_paths
+from qualification import HOUR, Observation
 
 HERE = Path(__file__).resolve().parent
 NODE = {"name": "D|US|1", "type": "ss", "server": "192.0.2.10", "port": 443,
@@ -39,19 +44,235 @@ def group(profile, name):
     return next(group for group in profile["proxy-groups"] if group["name"] == name)
 
 
-def js_render(config, now):
+def js_render(config, now, script=None):
     return subprocess.check_output(
         ["node", "-e",
          """const fs = require("fs"), vm = require("vm");
+const [script, input] = JSON.parse(fs.readFileSync(0, "utf8"));
 const s = {Date:{now:() => Number(process.argv[2])}};
-vm.runInNewContext(fs.readFileSync(process.argv[1], "utf8"), s);
-process.stdout.write(s.subMod(fs.readFileSync(0, "utf8"), "clash"));""",
-         str(HERE / "home-managed.js"), str(now)],
-        input=publisher.dump_profile(config).encode(),
+vm.runInNewContext(script, s);
+process.stdout.write(s.subMod(input, "clash"));""",
+         "fixture", str(now)],
+        input=json.dumps([script or (HERE / "home-managed.js").read_text(),
+                          publisher.dump_profile(config)]).encode(),
     )
 
 
 class ProfileTest(unittest.TestCase):
+    def test_both_profiles_use_native_unlock_with_independent_country_and_health(self):
+        now = datetime(2026, 11, 27, 8, tzinfo=UTC)
+        stamp = int(now.timestamp() * 1000)
+        nodes = [NODE, OTHER, OTHER | {"name": "D|US|3", "port": 4003}]
+        def node_row(hours, **provides):
+            return {"unlock_check_at": (now - timedelta(hours=hours)).isoformat(),
+                    "unlock_summary": json.dumps({"providers": [
+                        {"provider": provider, "status": status, "region": region}
+                        for provider, (status, region) in provides.items()]})}
+
+        aliases = {f"raw-{i}": node["name"] for i, node in enumerate(nodes)}
+        members = {
+            "raw-0": node_row(1, openai=("partial", "US"), claude=("available", "JP"),
+                              gemini=("available", "US")),
+            "raw-1": node_row(1, openai=("available", "US"), claude=("available", "US")),
+            "raw-2": node_row(13, openai=("available", "US")),
+        }
+        events = publisher.native_ai_observations(nodes, aliases, members, now)
+        paths = explicit_paths(nodes)
+        for index, node in enumerate(nodes):
+            events.append(Observation(paths[node["name"]][1], "health", stamp, stamp,
+                                      "failed" if index == 1 else "success"))
+        state = {"outage": False, "speed": {}, "records": [asdict(event) for event in events]}
+        for raw, wire in publisher.guarded_pair(rule_bundle(), nodes, state, "home.test",
+                                                 "https://geo.home.test", stamp).values():
+            actual = publisher.guarded_at(raw, wire, stamp)
+            self.assertEqual(group(actual, "🤖 ChatGPT")["proxies"], ["REJECT"])
+            self.assertEqual(group(actual, "🤖 Gemini")["proxies"], [NODE["name"]])
+            self.assertEqual(group(actual, "🤖 Claude")["proxies"], [NODE["name"]])
+        members["raw-0"] = node_row(0, openai=("available", "us"), gemini=("available", "JP"))
+        actual = publisher.native_ai_observations(nodes, aliases, members, now)
+        self.assertTrue(any(o.metric == "openai" and o.exit_country == "US" and o.result == "success"
+                            for o in actual))
+
+    def test_guarded_pair_requires_independent_round_evidence(self):
+        now = 6 * HOUR
+        paths = explicit_paths([NODE, OTHER])
+        a, b = (paths[node["name"]][1] for node in (NODE, OTHER))
+        events = [Observation(a, "health", now, now, "success"),
+                  Observation(b, "health", now, now, "failed"),
+                  Observation(a, "openai", now, now, "success", "US"),
+                  Observation(a, "gemini", now, now, "success", "SG")]
+        state = {"records": [asdict(event) for event in events], "outage": False,
+                 "speed": {a: {"observed_at": now, "payload_bytes": 1024, "duration": 1.0, "valid": True}}}
+        bundle = rule_bundle()
+        download_rule = f"DOMAIN,release-assets.githubusercontent.com,{publisher.DOWNLOAD_GROUP}"
+        bundle["rules"].insert(-1, download_rule)
+        config = publisher.guarded_pair(bundle, [NODE, OTHER], state, "home.test",
+                                        "https://geo.home.test", now)
+        for raw, wire in config.values():
+            script = publisher.guarded_script({raw["x-home-snapshot"]: wire})
+            good = yaml.safe_load(js_render(raw, now, script))
+            self.assertEqual(good["proxies"], [NODE])
+            self.assertEqual(group(good, publisher.MANUAL)["proxies"], [NODE["name"]])
+            self.assertEqual(group(good, "🤖 ChatGPT")["proxies"], [NODE["name"]])
+            self.assertEqual(group(good, "🤖 Gemini")["proxies"], ["REJECT"])
+            self.assertEqual(group(good, publisher.TELEGRAM_GROUP)["proxies"], [NODE["name"], publisher.DEFAULT])
+            self.assertEqual(group(good, publisher.DOWNLOAD_GROUP)["proxies"], [NODE["name"], publisher.DEFAULT])
+            self.assertIn(download_rule, good["rules"])
+            expired = yaml.safe_load(js_render(raw, now + 12 * HOUR, script))
+            self.assertEqual(expired["proxies"], [])
+            self.assertEqual(group(expired, publisher.DEFAULT)["proxies"], ["REJECT"])
+
+    def test_download_selection_keeps_tied_fast_candidates_but_not_slow_ones(self):
+        now = 6 * HOUR
+        nodes = [NODE | {"name": f"D|US|{i}", "port": 410 + i} for i in range(1, 9)]
+        paths = explicit_paths(nodes)
+        state = {"outage": False, "records": [], "speed": {}}
+        for index, node in enumerate(nodes):
+            identity = paths[node["name"]][1]
+            state["records"].append(asdict(Observation(identity, "health", now, now, "success")))
+            state["speed"][identity] = {"observed_at": now, "payload_bytes": 4_000 if index < 6 else 100,
+                                        "duration": 1.0, "valid": True}
+        state["speed"][paths[nodes[-1]["name"]][1]].update(payload_bytes=100_000, target=1)
+        state["speed"][paths[nodes[-2]["name"]][1]].update(payload_bytes=100_000, band=7)
+        raw, wire = publisher.guarded_pair(rule_bundle(), nodes, state, "home.test",
+                                            "https://geo.home.test", now)["openclash"]
+        config = publisher.guarded_at(raw, wire, now)
+        self.assertEqual(group(config, publisher.TELEGRAM_GROUP)["proxies"],
+                         [node["name"] for node in nodes[:6]] + [publisher.DEFAULT])
+        self.assertIn(nodes[-1]["name"], group(config, publisher.MANUAL)["proxies"])
+
+    def test_guarded_native_template_does_not_export_unrendered_or_expired_nodes(self):
+        direct = publisher.DIRECT_GROUP
+        strict = min(publisher.AI)
+        child = OTHER | {"dialer-proxy": NODE["name"]}
+        profile = {
+            "mode": "rule", "proxies": [NODE, child],
+            "proxy-groups": [
+                {"name": direct, "type": "select", "proxies": ["DIRECT"]},
+                {"name": "manual", "type": "select", "proxies": [child["name"], NODE["name"]]},
+                {"name": strict, "type": "select", "proxies": [child["name"]]},
+            ],
+            "rules": [f"DOMAIN,home.test,{direct}", f"DOMAIN,ai.test,{strict}", "MATCH,manual"],
+        }
+        raw, wire = publisher.guarded_template(profile, {NODE["name"]: 300, child["name"]: 400},
+                                               {strict: {child["name"]: 250}})
+        self.assertEqual(raw["proxies"], [])
+        self.assertEqual(group(raw, strict)["proxies"], ["REJECT"])
+        self.assertNotIn("fixture", publisher.dump_profile(raw))
+        with self.assertRaisesRegex(ValueError, "marker does not match"):
+            publisher.guarded_script({raw["x-home-snapshot"]: [[], [], {}, {}]})
+        script = publisher.guarded_script({raw["x-home-snapshot"]: wire})
+
+        for now, active, ai in (
+            (249, [NODE, child], [child["name"]]),
+            (250, [NODE, child], ["REJECT"]),
+            (300, [], ["REJECT"]),
+        ):
+            with self.subTest(now=now):
+                code = """
+const fs = require("fs"), vm = require("vm");
+const [script, input] = JSON.parse(fs.readFileSync(0, "utf8"));
+const s = {Date:{now:() => Number(process.argv[1])}};
+vm.runInNewContext(script, s);
+process.stdout.write(s.subMod(input, "clash"));
+"""
+                rendered = yaml.safe_load(subprocess.check_output(
+                    ["node", "-e", code, str(now)], text=True,
+                    input=json.dumps([script, publisher.dump_profile(raw)]),
+                ))
+                self.assertEqual(rendered["proxies"], active)
+                self.assertEqual(group(rendered, strict)["proxies"], ai)
+                self.assertEqual(group(rendered, direct)["proxies"], ["DIRECT"])
+                self.assertEqual(group(rendered, "manual")["proxies"],
+                                 [child["name"], NODE["name"]] if active else ["REJECT"])
+                self.assertNotIn("x-home-snapshot", rendered)
+                self.assertEqual(rendered["rules"], profile["rules"])
+
+        group(profile, strict)["proxies"] = ["manual"]
+        with self.assertRaisesRegex(ValueError, "Strict groups"):
+            publisher.guarded_template(profile, {NODE["name"]: 300, child["name"]: 400}, {})
+
+    def test_original_fields_use_configured_proxy_and_refresh_on_native_pull(self):
+        with TemporaryDirectory() as temp:
+            home = Path(temp)
+            db = home / "fixture.db"
+            url = "https://source.example.test/profile"
+            link = "vless://fixture@proxy.example.test"
+            headers = '[{"key":"X-Example","value":"test"}]'
+            with closing(sqlite3.connect(db)) as conn, conn:
+                conn.execute("""CREATE TABLE airports (
+                    name, url, user_agent, request_headers, download_with_proxy,
+                    proxy_link, skip_tls_verify, last_run_time)""")
+                conn.execute("INSERT INTO airports VALUES (?, ?, ?, ?, 1, ?, 0, ?)",
+                             ("source-a", url, "clash.meta", headers, link, "first"))
+            fixture = b"proxies: [{name: example, udp: true}]"
+            members = {"example": {"source": "source-a", "id": 1, "link": "fixture", "content_hash": "test"}}
+            with (
+                patch.multiple(publisher, DB=db, HOME=home),
+                patch.object(publisher, "source_tunnel", side_effect=lambda _: nullcontext(10000)) as tunnel,
+                patch.object(publisher, "download_source", return_value=fixture) as download,
+            ):
+                self.assertEqual(publisher.original_proxies(members)["example"]["udp"], True)
+                tunnel.assert_called_once_with(link)
+                download.assert_called_once_with(url, "clash.meta", headers, 10000)
+                publisher.original_proxies(members)
+                self.assertEqual(download.call_count, 1)
+                cache = home / "source-fields-source-a.json"
+                prior_cache = cache.read_bytes()
+                with closing(sqlite3.connect(db)) as conn, conn:
+                    conn.execute("UPDATE airports SET last_run_time='second'")
+                download.side_effect = OSError("private failure")
+                with self.assertLogs(level="WARNING") as log:
+                    self.assertTrue(publisher.original_proxies(members)["example"]["udp"])
+                self.assertIn("verified unchanged cached fields: source-a", log.output[0])
+                self.assertNotIn("private failure", log.output[0])
+                self.assertEqual(download.call_count, 2)
+                self.assertEqual(cache.read_bytes(), prior_cache)
+                changed = {"example": members["example"] | {"content_hash": "new"}}
+                with self.assertRaisesRegex(RuntimeError, "^Cannot verify original proxy fields for source-a$"):
+                    publisher.original_proxies(changed)
+                with closing(sqlite3.connect(db)) as conn, conn:
+                    conn.execute("UPDATE airports SET user_agent='changed'")
+                with self.assertRaisesRegex(RuntimeError, "^Cannot verify original proxy fields for source-a$"):
+                    publisher.original_proxies(members)
+                self.assertEqual(download.call_count, 4)
+                legacy = {"revision": publisher.hashlib.sha256(
+                    json.dumps(sorted(publisher.native_inventory(members)), ensure_ascii=False).encode()
+                ).hexdigest(), "proxies": {"example": {"name": "example", "udp": True}}}
+                cache.write_text(json.dumps(legacy))
+                with self.assertLogs(level="WARNING"):
+                    self.assertTrue(publisher.original_proxies(members)["example"]["udp"])
+                self.assertEqual(json.loads(cache.read_text()), legacy)
+                download.side_effect = ValueError("invalid source response")
+                with self.assertRaisesRegex(RuntimeError, "^Cannot verify original proxy fields for source-a$"):
+                    publisher.original_proxies(members)
+                with closing(sqlite3.connect(db)) as conn, conn:
+                    conn.execute("UPDATE airports SET proxy_link=''")
+                with self.assertRaisesRegex(RuntimeError, "^Cannot verify original proxy fields for source-a$"):
+                    publisher.original_proxies(members)
+                self.assertEqual(download.call_count, 6)
+
+    def test_source_request_keeps_native_headers_and_never_follows_redirect(self):
+        with patch.object(source_fetch.http.client, "HTTPSConnection") as https:
+            connection = https.return_value
+            response = connection.getresponse.return_value.__enter__.return_value
+            response.status = 302
+            with self.assertRaisesRegex(ValueError, "Unexpected source status"):
+                source_fetch.download_source(
+                    "https://source.example.test/path?q=fixture", " native ",
+                    '[{"key":"X-Foo","value":"one"},{"key":"X-Foo","value":"two"},'
+                    '{"key":"user-agent","value":"must-not-win"}]', 10000,
+                )
+            https.assert_called_once_with("127.0.0.1", 10000, timeout=20)
+            connection.set_tunnel.assert_called_once_with("source.example.test", 443)
+            connection.putrequest.assert_called_once_with("GET", "/path?q=fixture", skip_host=True)
+            self.assertEqual([tuple(c.args) for c in connection.putheader.call_args_list], [
+                ("Host", "source.example.test"), ("User-Agent", "native"),
+                ("X-Foo", "one"), ("X-Foo", "two"),
+            ])
+            response.read.assert_not_called()
+            connection.close.assert_called_once_with()
+
     def test_missing_source_cannot_replace_live_pair(self):
         with TemporaryDirectory() as temporary:
             database = Path(temporary) / "fixture.db"
@@ -279,6 +500,33 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(self.writes, ["openclash.yaml"])
         self.assertTrue(self.journal.is_file())
 
+    def test_drift_during_recovery_readback_keeps_journal(self):
+        for drift in ("template", "share"):
+            with self.subTest(drift=drift):
+                self.interrupt_release()
+                original = self.shares
+                path = publisher.template_path("openclash.yaml")
+
+                def drift_during_readback(origin, share, expected, drift=drift, path=path, original=original):
+                    raw = self.readback(origin, share, expected)
+                    if share == "/flclash":
+                        if drift == "template":
+                            path.write_text("mode: global\n")
+                        else:
+                            self.shares = deepcopy(original)
+                            self.shares["openclash"]["share_id"] += 1
+                    return raw
+
+                with self.assertRaisesRegex(RuntimeError, "Native subscriptions changed during rollback"):
+                    self.restore(readback=drift_during_readback, settled=self.pending_digest())
+                self.assertTrue(self.journal.is_file())
+                if drift == "template":
+                    self.assertEqual(path.read_text(), "mode: global\n")
+                    path.write_text(publisher.dump_profile(self.before["openclash"]))
+                self.shares = original
+                self.restore()
+                self.assertFalse(self.journal.exists())
+
     def test_restore_write_is_journaled_before_dispatch(self):
         self.interrupt_release()
 
@@ -313,6 +561,70 @@ class ReleaseTest(unittest.TestCase):
             self.restore()
         self.assertTrue(self.journal.is_file())
         self.assertFalse(self.writes)
+
+    def test_capture_native_ids_without_replacing_the_legacy_registry(self):
+        registry = self.home / "shares.json"
+        registry.write_text(json.dumps({kind: share["url"] for kind, share in self.shares.items()}))
+        before = registry.read_bytes()
+        script = (HERE / "home-managed.js").read_text()
+        with patch.multiple(publisher, managed_script=lambda key: (1, script), enabled_airports=lambda: [1, 2],
+                            read_subscription=lambda name, *args: self.shares[name], native_readback=self.readback):
+            publisher.register_guarded_bindings("https://fixture.test", "key")
+        self.assertEqual(self.reads, list(self.targets))
+        self.assertEqual(registry.read_bytes(), before)
+        self.assertEqual(json.loads((self.home / "guarded-bindings.json").read_bytes()), self.shares)
+
+    def test_binding_capture_rejects_unrecognized_native_script(self):
+        with (patch.object(publisher, "managed_script", return_value=(1, "unknown")),
+              self.assertRaisesRegex(RuntimeError, "not a known legacy renderer")):
+            publisher.register_guarded_bindings("https://fixture.test", "key")
+        self.assertFalse((self.home / "guarded-bindings.json").exists())
+
+    def test_recovery_after_inventory_change_rebuilds_without_replaying_old_candidate(self):
+        members = {"sample": {"id": 42, "link": "fixture", "content_hash": "fresh"}}
+        fresh_input = publisher.snapshot_stamp(sorted(publisher.native_inventory(members)))
+        state = {"records": [], "speed": {}, "latencies": {}, "outage": False}
+        guarded = publisher.guarded_pair(rule_bundle(), [NODE, OTHER], state,
+                                         "home.test", "https://geo.home.test", 1000)
+        fresh = {"batch": "rules", "round": 2, "inventory": fresh_input, "registry": {},
+                 "templates": {kind: raw for kind, (raw, _) in guarded.items()},
+                 "snapshots": {raw["x-home-snapshot"]: wire for raw, wire in guarded.values()}}
+        old = deepcopy(fresh)
+        old["round"], old["inventory"] = 1, "outdated"
+        old["templates"]["openclash"]["dns"]["fake-ip-filter"].append("+.old.test")
+        script_before = "fixture legacy script"
+        pending = {"version": 4, "candidate": old, "shares": self.shares, "in_flight": "openclash",
+                   "script_before": publisher.digest_text(script_before),
+                   "before": {kind: publisher.digest_text(publisher.template_path(name).read_text())
+                              for kind, name in self.targets.items()}}
+        self.journal.write_text(json.dumps(pending))
+        self.write("key", "openclash.yaml", publisher.dump_profile(old["templates"]["openclash"]), exists=True)
+        self.writes.clear()
+        script = script_before
+
+        def update(key, endpoint, body):
+            nonlocal script
+            self.assertEqual(endpoint, "script/update")
+            script = body["content"]
+
+        with patch.multiple(publisher, SPOOL=self.stage.parent, enabled_airports=lambda: [1, 2],
+                            read_subscription=lambda name, target, *a, **kw: self.shares[name],
+                            managed_script=lambda key: (1, script), api=update, template=self.write,
+                            guarded_readback=lambda *args: b"fixture", rule_snapshot=lambda staging: ({}, "rules"),
+                            snapshot=lambda: members), patch.object(publisher, "build_preview", return_value=fresh) as build:
+            opts = SimpleNamespace(verify_origin="https://fixture.test")
+            with self.assertRaisesRegex(RuntimeError, "Unconfirmed native write"):
+                publisher.run_guarded(opts, "key", recover=True, refresh=True)
+            build.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, "inventory changed"):
+                publisher.run_guarded(opts, "key", recover=True, settled_digest=self.pending_digest())
+            self.assertEqual(self.writes, [])
+            publisher.run_guarded(opts, "key", recover=True, settled_digest=self.pending_digest(), refresh=True)
+            build.assert_called_once_with(opts)
+        self.assertEqual(self.writes, list(self.targets.values()))
+        self.assertEqual(script, publisher.guarded_script(fresh["snapshots"]))
+        self.assertEqual(json.loads((self.home / "guarded-release.json").read_bytes())["round"], 2)
+        self.assertFalse(self.journal.exists())
 
 
 if __name__ == "__main__":

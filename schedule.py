@@ -1,4 +1,4 @@
-"""Run at :05 and :35 Shanghai time; never replay a backlog of slots."""
+"""Run the configured Shanghai-time schedule without replaying old slots."""
 
 import fcntl
 import json
@@ -15,8 +15,11 @@ from state import write_state
 ZONE = ZoneInfo("Asia/Shanghai")
 
 
-def due_slot(now):
+def due_slot(now, guarded=False):
     local = now.astimezone(ZONE).replace(second=0, microsecond=0)
+    if guarded:
+        slot = local.replace(hour=local.hour // 6 * 6, minute=5)
+        return slot if slot <= local else slot - timedelta(hours=6)
     if local.minute >= 35:
         return local.replace(minute=35)
     if local.minute >= 5:
@@ -24,8 +27,21 @@ def due_slot(now):
     return (local - timedelta(hours=1)).replace(minute=35)
 
 
-def attempt(slot, home, publish):
-    marker = home / ".scheduled-slot.json"
+def publish_cycle(args, key, guarded):
+    released = (publisher.HOME / "guarded-release.json").is_file()
+    if guarded != released:
+        raise RuntimeError("Schedule mode does not match the verified native publication mode")
+    if guarded:
+        candidate = publisher.preview(args)
+        publisher.run_guarded(args, key)
+        return not candidate["outage"]
+    else:
+        publisher.run(args, key)
+        return True
+
+
+def attempt(slot, home, publish, *, guarded=False, now=None):
+    marker = home / (".guarded-scheduled-slot.json" if guarded else ".scheduled-slot.json")
     with (home / ".publish.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -33,20 +49,24 @@ def attempt(slot, home, publish):
             return
         if marker.exists():
             prior = json.loads(marker.read_bytes())
-            if prior["slot"] >= slot:
+            if (prior["slot"] > slot or (prior["slot"] == slot and
+                    (not guarded or prior["status"] == "verified" or now.isoformat() < prior["retry_after"]))):
                 return
         if (home / "pending-release.json").exists():
             # A manual recovery decides completion; do not consume another slot meanwhile.
             return
-        write_state(marker, {"slot": slot, "status": "started"})
+        record = {"slot": slot, "status": "started"}
+        if guarded:
+            record["retry_after"] = (now + timedelta(minutes=30)).isoformat()
+        write_state(marker, record)
         try:
-            publish()
+            result = publish()
         except Exception as error:  # noqa: BLE001 - record failed slot and redact external errors
-            write_state(marker, {"slot": slot, "status": "failed"})
+            write_state(marker, {**record, "status": "failed"})
             message = str(error) if type(error) is RuntimeError else type(error).__name__
             print(f"Scheduled publication stopped: {message}", flush=True)
         else:
-            write_state(marker, {"slot": slot, "status": "verified"})
+            write_state(marker, {**record, "status": "degraded" if result is False else "verified"})
 
 
 def main():
@@ -60,16 +80,21 @@ def main():
     if enabled == "0":
         stop.wait()
         return
+    mode = os.environ.get("PUBLISH_SCHEDULE_MODE", "legacy")
+    if mode not in {"legacy", "guarded"}:
+        raise SystemExit("Invalid PUBLISH_SCHEDULE_MODE")
+    guarded = mode == "guarded"
     args = publisher.load_configuration(Path("/run/publisher/config.json"))
 
     def publish():
         key = Path("/run/publisher/maintenance.key").read_text().strip()
         if not key:
             raise RuntimeError("Maintenance key is empty")
-        publisher.run(args, key)
+        return publish_cycle(args, key, guarded)
 
     while not stop.is_set():
-        attempt(due_slot(datetime.now(ZONE)).isoformat(), publisher.HOME, publish)
+        now = datetime.now(ZONE)
+        attempt(due_slot(now, guarded=guarded).isoformat(), publisher.HOME, publish, guarded=guarded, now=now)
         stop.wait(10)
 
 

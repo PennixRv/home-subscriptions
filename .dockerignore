@@ -4,6 +4,10 @@
 !LICENSE
 !publisher.py
 !schedule.py
+!source_fetch.py
 !state.py
 !validation.py
 !home-managed.js
+!guarded-profile.js
+!qualification.py
+!node_probe.py

@@ -37,8 +37,10 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     stop_grace_period: 6m
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777"]
     environment:
       PUBLISH_SCHEDULE_ENABLED: "${PUBLISH_SCHEDULE_ENABLED:-0}"
+      PUBLISH_SCHEDULE_MODE: "${PUBLISH_SCHEDULE_MODE:-legacy}"
     volumes:
       - {type: bind, source: "${SUBLINK_DB:?}", target: /app-data/db, read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: "${SUBLINK_TEMPLATES:?}", target: /app-data/template, read_only: true, bind: {create_host_path: false}}
