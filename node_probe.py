@@ -4,6 +4,7 @@ import hashlib
 import http.client
 import json
 import re
+import ssl
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict, dataclass
@@ -21,6 +22,7 @@ from source_fetch import core_tunnel
 
 RESERVED = {"DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL"}
 DOWNLOAD_BLOCK = 64 * 1024
+TRANSIENT_SPEED = {"response_timeout", "response_failure"}
 
 
 class ProbeDeadline(TimeoutError):
@@ -132,34 +134,59 @@ def small_probe(url, port, timeout):
         return message.status, monotonic() - start
 
 
+@dataclass(frozen=True)
+class ExitProbe:
+    result: str
+    country: str | None
+    ip: str | None
+    checks: dict[str, str]
+
+
 def exit_probe(targets, port, timeout):
-    """Require both HTTPS reflectors to observe the same public exit and country."""
-    opinions = []
+    """Observe both endpoints; country agreement does not imply IP agreement."""
+    opinions, checks = [], {}
     for format, keys in (("trace", ("ip", "loc")), ("json", ("ip", "country_code"))):
         try:
             with response(targets[format], port, timeout) as message:
+                if message.status != 200:
+                    checks[format] = f"http_{message.status}"
+                    continue
                 body = message.read(8193)
-                if message.status != 200 or len(body) > 8192:
-                    return None
+            if len(body) > 8192:
+                raise ValueError("Oversized reflector response")
             if format == "trace":
                 pairs = [line.split("=", 1) for line in body.decode().splitlines() if "=" in line]
                 data = dict(pairs)
                 if any(sum(k == key for k, _ in pairs) != 1 for key in keys):
-                    return None
+                    raise ValueError("Invalid reflector fields")
             else:
                 data = json.loads(body)
                 if not isinstance(data, dict) or data.get("success") is not True:
-                    return None
+                    raise ValueError("Invalid reflector response")
             ip, country = (data[key] for key in keys)
             if not isinstance(ip, str) or not isinstance(country, str):
-                return None
+                raise TypeError("Invalid reflector value")
             ip = ip_address(ip)
             if not ip.is_global or ip.is_multicast or not re.fullmatch(r"[A-Z]{2}", country):
-                return None
+                raise ValueError("Invalid public IP or country")
+            if country in {"XX", "ZZ", "T1"}:
+                raise ValueError("No country")
+            checks[format] = country
             opinions.append((str(ip), country))
-        except (ValueError, KeyError, OSError, http.client.HTTPException):
-            return None
-    return opinions[0] if opinions[0] == opinions[1] else None
+        except TimeoutError:
+            checks[format] = "timeout"
+        except ssl.SSLError:
+            checks[format] = "tls_error"
+        except (TypeError, ValueError, KeyError):
+            checks[format] = "invalid_response"
+        except (OSError, http.client.HTTPException):
+            checks[format] = "transport_error"
+    if len(opinions) < 2:
+        return ExitProbe("unknown", opinions[0][1] if opinions else None, None, checks)
+    first, second = opinions
+    if first[1] != second[1]:
+        return ExitProbe("failed", None, None, checks)
+    return ExitProbe("success", first[1], first[0] if first == second else None, checks)
 
 
 @dataclass(frozen=True)
@@ -255,19 +282,19 @@ def health_probe(targets, port, timeout):
             results.append(("failed", None))
         else:
             results.append(("success" if status == 204 else "unknown", duration))
-    if any(state == "success" for state, _ in results):
-        if results[0][0] != "success":
-            return "success", None
-        samples = [results[0][1]]
+    for target, (state, duration) in zip(targets, results, strict=True):
+        if state != "success":
+            continue
+        samples = [duration]
         for _ in range(2):
             try:
-                status, duration = small_probe(targets[0], port, timeout)
+                status, duration = small_probe(target, port, timeout)
             except (OSError, http.client.HTTPException):
                 break
             if status != 204:
                 break
             samples.append(duration)
-        return "success", median(samples)
+        return "success", (target, median(samples))
     return ("failed" if results and all(state == "failed" for state, _ in results) else "unknown"), None
 
 
@@ -279,9 +306,8 @@ def collect_node(name, path, identity, settings, started):
         observations = [Observation(identity, "health", started, epoch_ms(), health)]
         if health == "success" and "exit" in settings:
             result = exit_probe(settings["exit"], port, settings["timeout"])
-            ip, country = result or (None, None)
             observations.append(Observation(identity, "exit", started, epoch_ms(),
-                                            "success" if result else "unknown", country, ip))
+                                            result.result, result.country, result.ip, result.checks))
         return observations, latency
 
 
@@ -344,8 +370,11 @@ def collect_round(proxies, settings, prior):
     record["records"].extend(asdict(item) for item in first)
     if speed and reachable:
         sample_speed(paths, reachable, speed, record["speed"])
-    record["latencies"] = {paths[name][1]: value for name, value in latencies.items()
-                           if before[0] == settings["health"][0]}
+    record["latencies"], record["backup_latencies"] = (
+        {paths[name][1]: duration for name, (target, duration) in latencies.items() if target == endpoint}
+        for endpoint in settings["health"]
+    )
+    record["health_urls"] = settings["health"]
     record["census_completed"] = ended
     return record
 
@@ -413,6 +442,14 @@ def sample_speed(paths, reachable, settings, previous):
     for identity, history in attempts.items():
         target, result, observed = history[-1]
         before = previous.get(identity, {})
+        prior_target = before.get("target", 0)
+        # A fallback failure must not erase a still-fresh successful sample from
+        # the target that also had a transient response failure this round.
+        if not result.valid and result.reason in TRANSIENT_SPEED:
+            prior_failure = next((attempt for attempt in reversed(history)
+                                  if attempt[0] == prior_target and attempt[1].reason in TRANSIENT_SPEED), None)
+            if prior_failure and before.get("valid_rate"):
+                target, result, observed = prior_failure
         comparable = (before.get("target", 0) == target
                       and 0 <= observed - before.get("valid_at", 0) < 48 * HOUR)
         previous_band = before.get("band") if comparable else None
@@ -422,9 +459,14 @@ def sample_speed(paths, reachable, settings, previous):
         band = speed_band(min(rate, prior_rate or rate), previous_band) if rate else previous_band
         lower = (result.payload_bytes / settings["window_seconds"]
                  if result.reason == "byte_cap_reached" else None)
+        transient = result.reason in TRANSIENT_SPEED
+        streak = min(2, 1 + before.get("transient_streak", int(before.get("reason") in TRANSIENT_SPEED))) \
+            if transient and comparable else int(transient)
+        keep_prior = comparable and (transient or lower is not None)
         previous[identity] = {**asdict(result), "observed_at": observed, "target": target,
-                              "valid_at": observed if result.valid else before.get("valid_at", 0) if comparable else 0,
-                              "valid_rate": rate or prior_rate, "band": band, "lower_rate": lower,
+                              "valid_at": observed if result.valid else before.get("valid_at", 0) if keep_prior else 0,
+                              "valid_rate": rate or (prior_rate if keep_prior else None),
+                              "band": band, "lower_rate": lower, "transient_streak": streak,
                               "cap_retested_at": observed if identity in retested else before.get("cap_retested_at", 0),
                               "attempts": [sample.reason for _, sample, _ in history]}
 
@@ -434,6 +476,25 @@ def speed_band(rate, previous=None):
     if previous is not None and 0.9 * 2**(previous - 1) <= rate < 1.1 * 2**previous:
         return previous
     return frexp(rate)[1]
+
+
+def speed_evidence(sample, now):
+    """Return source, band, rate, measurement time, never a renewed stale result."""
+    if not sample:
+        return None
+    target, observed = sample.get("target", 0), sample["observed_at"]
+    band = sample.get("band")
+    if (sample["valid"] or sample.get("lower_rate")) and sample["duration"] > 0:
+        rate = sample["payload_bytes"] / sample["duration"] if sample["valid"] else sample["lower_rate"]
+        if band is None or not sample["valid"]:
+            band = speed_band(rate)
+    elif (sample.get("reason") in TRANSIENT_SPEED and sample.get("valid_rate") and band is not None
+          and sample.get("transient_streak", 1) == 1):
+        rate, observed = sample["valid_rate"], sample["valid_at"]
+    else:
+        return None
+    if band is not None and rate > 0 and 0 <= now - observed < 48 * HOUR:
+        return target, band, rate, observed
 
 
 def validate_settings(settings):

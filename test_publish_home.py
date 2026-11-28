@@ -85,6 +85,67 @@ class ProfileTest(unittest.TestCase):
             "不含标注的节点": "L|JP|1",
         }), {"D|SG|2": "联通电信"})
 
+    def test_source_regions_require_unambiguous_clues_across_aliases(self):
+        self.assertEqual(publisher.source_regions({
+            "🇺🇸美国圣何塞02｜三网": "D|1", "US04｜三网": "D|1",
+            "🇸🇬新加坡高速03|BGP|CTCUCM": "L|2",
+            "英国伦敦01": "L|3", "London 02": "L|3",
+            "🇺🇸日本01": "D|4", "USA": "D|4",
+            "美国02": "D|5", "Singapore 03": "D|5",
+            "asus 03": "D|6",
+        }), {"D|1": "US", "L|2": "SG", "L|3": "GB"})
+
+    def test_star_is_not_a_rank_penalty_and_uses_native_unlock_in_all_three_profiles(self):
+        now = 6 * HOUR
+        nodes = [NODE | {"name": f"D|US|{i}", "port": 410 + i} for i in range(1, 6)]
+        identities = {n: row[1] for n, row in explicit_paths(nodes).items()}
+        hints = {name: "US" for name in identities}
+        state = {"outage": False, "round": now, "records": [], "speed": {}, "latencies": {}}
+        exits = [("unknown", None, None, {}),
+                 ("success", "US", "1.1.1.1", {"trace": "US", "json": "US"}),
+                 ("unknown", "SG", None, {"trace": "SG", "json": "http_429"}),
+                 ("failed", None, None, {"trace": "GB", "json": "US"}),
+                 ("success", "US", None, {"trace": "US", "json": "US"})]
+        for i, (identity, exit_case) in enumerate(zip(identities.values(), exits, strict=True)):
+            state["latencies"][identity] = (i + 1) / 10
+            state["records"] += [asdict(Observation(identity, "health", now, now, "success")),
+                                 asdict(Observation(identity, "exit", now, now, *exit_case)),
+                                 asdict(Observation(identity, "openai", now, now, "success")),
+                                 asdict(Observation(identity, "gemini", now, now, "failed"))]
+        with patch.object(publisher, "ROOT_DNS", {n: {} for n in (*publisher.ROOTS, publisher.PHONE)}):
+            profiles = publisher.guarded_pair(rule_bundle(), nodes, state, "home.test", "https://geo.home.test",
+                                              now, region_hints=hints, operators={"D|US|1": "三网"})
+        self.assertEqual(set(profiles), {*publisher.ROOTS, publisher.PHONE})
+        for raw, wire in profiles.values():
+            config = publisher.guarded_at(raw, wire, now)
+            self.assertEqual([node["name"] for node in config["proxies"]],
+                             ["D|US*|三网|1", "D|US|2", "D|SG*|3", "D|ZZ|4", "D|US|5"])
+            self.assertEqual(group(config, "🤖 ChatGPT 自动")["proxies"], ["D|US*|三网|1", "D|US|2", "D|US|5"])
+            self.assertEqual(group(config, "🤖 Gemini")["proxies"], ["REJECT"])
+            self.assertEqual(yaml.safe_load(js_render(raw, now, publisher.guarded_script(
+                {raw["x-home-snapshot"]: wire}))), config)
+
+    def test_backup_latency_cohort_gets_slots_without_mixing_scores(self):
+        now = 6 * HOUR
+        nodes = [NODE | {"name": f"{'D' if i < 12 else 'L'}|US|{i}", "port": 410 + i} for i in range(21)]
+        identities = {n: row[1] for n, row in explicit_paths(nodes).items()}
+        state = {"outage": False, "records": [], "speed": {}, "latencies": {}, "backup_latencies": {},
+                 "health_urls": ["https://primary.test/check", "https://backup.test/check"]}
+        for i, identity in enumerate(identities.values()):
+            state["records"].append(asdict(Observation(identity, "health", now, now, "success")))
+            state["speed"][identity] = {"observed_at": now, "payload_bytes": 4_000_000,
+                                        "duration": 1.0, "valid": True}
+            state["latencies" if i < 20 else "backup_latencies"][identity] = float(i + 1)
+        raw, wire = publisher.guarded_pair(rule_bundle(), nodes, state, "home.test",
+                                            "https://geo.home.test", now)["openclash"]
+        config = publisher.guarded_at(raw, wire, now)
+        preferred = group(config, publisher.PREFERRED)
+        self.assertEqual(len(preferred["proxies"]), 20)
+        self.assertIn(nodes[-1]["name"], preferred["proxies"])
+        self.assertEqual(preferred["url"], state["health_urls"][1])
+        telegram = group(config, publisher.TELEGRAM_GROUP)
+        self.assertEqual(telegram["proxies"][:-1], [n["name"] for n in [*nodes[:4], nodes[-1]]])
+
     def test_native_receipt_waits_for_current_completed_unlock_after_refresh(self):
         now = datetime(2026, 1, 1, 13, tzinfo=UTC)
         start = now - timedelta(minutes=10)

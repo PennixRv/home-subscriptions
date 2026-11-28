@@ -31,8 +31,8 @@ from urllib.request import (
 
 import yaml
 
-from node_probe import collect_round, explicit_paths, speed_band, validate_settings
-from qualification import HOUR, Observation, qualified_deadlines
+from node_probe import collect_round, explicit_paths, speed_evidence, validate_settings
+from qualification import HOUR, Observation, exit_region, qualified_deadlines
 from source_fetch import download_source, source_tunnel
 from state import sync_directory, write_state
 from validation import GEO, check_core
@@ -679,13 +679,51 @@ def source_operators(aliases):
     return {name: next(iter(hints)) for name, hints in by_name.items() if len(hints) == 1}
 
 
-def display_labels(config, ordinary, deadlines, identities, exits, operators):
+REGION_TERMS = {
+    "US": r"美国|美國|圣何塞|聖何塞|洛杉矶|洛杉磯|西雅图|西雅圖|纽约|紐約|United States|San Jose|Los Angeles|Seattle|New York|USA",
+    "SG": r"新加坡|狮城|獅城|Singapore",
+    "GB": r"英国|英國|伦敦|倫敦|United Kingdom|London|UK",
+    "HK": r"香港|Hong Kong",
+    "TW": r"台湾|台灣|臺灣|台北|臺北|Taiwan|Taipei",
+    "JP": r"日本|东京|東京|大阪|Japan|Tokyo|Osaka",
+    "KR": r"韩国|韓國|首尔|首爾|South Korea|Seoul",
+    "DE": r"德国|德國|法兰克福|法蘭克福|Germany|Frankfurt",
+    "FR": r"法国|法國|巴黎|France|Paris",
+    "NL": r"荷兰|荷蘭|阿姆斯特丹|Netherlands|Amsterdam",
+    "CA": r"加拿大|多伦多|多倫多|Canada|Toronto",
+    "AU": r"澳大利亚|澳大利亞|澳洲|悉尼|Australia|Sydney",
+    "MY": r"马来西亚|馬來西亞|Malaysia", "TH": r"泰国|泰國|Thailand",
+    "VN": r"越南|Vietnam", "ID": r"印尼|印度尼西亚|印度尼西亞|Indonesia",
+    "PH": r"菲律宾|菲律賓|Philippines", "IN": r"印度(?!尼)|India",
+    "RU": r"俄罗斯|俄羅斯|Russia", "TR": r"土耳其|Turkey",
+    "BR": r"巴西|Brazil", "MO": r"澳门|澳門|Macau|Macao", "CN": r"大陆|大陸|China",
+}
+REGION_PATTERN = {
+    code: re.compile(rf"(?<![A-Za-z])(?:(?i:{terms})|{code})(?![A-Za-z])")
+    for code, terms in REGION_TERMS.items()
+}
+REGION_FLAG = {''.join(chr(ord(letter) - ord('A') + 0x1F1E6) for letter in code): code
+               for code in REGION_TERMS}
+
+
+def source_regions(aliases):
+    by_name = {}
+    for original, name in aliases.items():
+        text = normalize("NFKC", original)
+        clues = {code for code, pattern in REGION_PATTERN.items() if pattern.search(text)}
+        clues.update(REGION_FLAG[flag] for flag in re.findall(r"[\U0001f1e6-\U0001f1ff]{2}", text)
+                     if flag in REGION_FLAG)
+        by_name.setdefault(name, set()).update(clues)
+    return {name: next(iter(clues)) for name, clues in by_name.items() if len(clues) == 1}
+
+
+def display_labels(config, ordinary, deadlines, regions, operators):
     labels = {}
     for name in ordinary:
         match = re.fullmatch(r"([DL])\|(?:[A-Z]{2}\|)?([0-9]+)", name)
         if match:
-            country = exits.get(identities[name], {}).get("exit_country")
-            region = country if isinstance(country, str) and re.fullmatch("[A-Z]{2}", country) else "ZZ"
+            country, approximate = regions[name]
+            region = country + ("*" if approximate else "") if country else "ZZ"
             hint = operators.get(name)
             labels[name] = "|".join(part for part in (match[1], region, hint, match[2]) if part)
     if len({labels.get(name, name) for name in ordinary}) != len(ordinary):
@@ -701,7 +739,7 @@ def display_labels(config, ordinary, deadlines, identities, exits, operators):
              for group, members in deadlines.items()})
 
 
-def ai_shortlist(members, identities, exits, latencies, history, incumbent):
+def ai_shortlist(members, identities, exits, latencies, history, incumbent, backup_latencies=None):
     """Prefer an incumbent that still has evidence, then distinct healthy exits."""
     left = set(members)
     ordered, ips, sources = [], set(), set()
@@ -715,10 +753,13 @@ def ai_shortlist(members, identities, exits, latencies, history, incumbent):
                 failures = 0
             ip = exits.get(identity, {}).get("exit_ip")
             delay = latencies.get(identity)
+            cohort = 0 if delay is not None else 1
+            if delay is None:
+                delay = (backup_latencies or {}).get(identity)
             return (bool(ordered) or identity != incumbent or failures > 0,
-                    ip in ips, ip is None, name.partition("|")[0] in sources,
+                    ip in ips, name.partition("|")[0] in sources,
                     failures, -sum(state == "success" for state in seen.values()),
-                    int(delay * 10) if delay is not None else float("inf"), name)
+                    cohort, int(delay * 10) if delay is not None else float("inf"), name)
 
         name = min(left, key=rank)
         ip = exits.get(identities[name], {}).get("exit_ip")
@@ -732,21 +773,29 @@ def ai_shortlist(members, identities, exits, latencies, history, incumbent):
     return ordered
 
 
-def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, incumbents=None, operators=None):
+def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, incumbents=None, operators=None,
+                 region_hints=None):
     paths = explicit_paths(proxies)
     identities = {name: value[1] for name, value in paths.items()}
-    ordinary, fresh, businesses = qualified_deadlines(
-        identities, [Observation(**item) for item in observations["records"]], now,
-        census_outage=observations["outage"], current_round=observations.get("round"),
-    )
+    records = [Observation(**item) for item in observations["records"]]
+    current_round = observations.get("round")
+    ordinary, fresh, businesses = qualified_deadlines(identities, records, now,
+        census_outage=observations["outage"], current_round=current_round, region_hints=region_hints)
     ordinary = {name: expiry for name, expiry in ordinary.items()
                 if all(hop["name"] in ordinary for hop in paths[name][0])}
     nodes = [node for node in proxies if node["name"] in ordinary]
     fresh_nodes = set(ordinary) & set(fresh)
     latency = observations.get("latencies", {})
-    exits = {item["identity"]: item for item in observations["records"]
-             if item["metric"] == "exit" and item["result"] == "success"
-             and item["round_started"] == observations.get("round")}
+    backup_latency = observations.get("backup_latencies", {})
+    exit_round = {}
+    for item in records:
+        if item.metric == "exit" and item.round_started == current_round:
+            previous = exit_round.get(item.identity)
+            if previous is None or item.observed_at > previous.observed_at:
+                exit_round[item.identity] = item
+    exits = {identity: {"exit_ip": item.exit_ip} for identity, item in exit_round.items() if item.exit_ip}
+    regions = {name: exit_region(exit_round.get(identities[name]), (region_hints or {}).get(name))
+               for name in ordinary}
     history = {identity: {} for identity in identities.values()}
     for item in observations["records"]:
         if (item["metric"] == "health" and item["identity"] in history
@@ -756,59 +805,75 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, incu
     used_ips = set()
     source_counts = Counter()
     remainder = []
-    eligible = sorted((name for name in fresh_nodes if identities[name] in latency),
-                      key=lambda name: (latency[identities[name]], name))
-    representatives = {}
-    if eligible:
-        ceiling = latency[identities[eligible[0]]] + 0.15
+    def latency_order(samples):
+        eligible = sorted((name for name in fresh_nodes if identities[name] in samples),
+                          key=lambda name: (samples[identities[name]], name))
+        if not eligible:
+            return []
+        representatives = {}
+        ceiling = samples[identities[eligible[0]]] + 0.15
         for name in eligible:
-            country = exits.get(identities[name], {}).get("exit_country")
-            if country and latency[identities[name]] <= ceiling:
+            country, _ = regions[name]
+            if country and samples[identities[name]] <= ceiling:
                 representatives.setdefault((name.partition("|")[0], country), name)
-    for name in dict.fromkeys([*list(representatives.values())[:8], *eligible]):
-        ip = exits.get(identities[name], {}).get("exit_ip")
-        source = name.partition("|")[0]
-        if source_counts[source] >= 12:
-            remainder.append(name)
-            continue
-        if ip and ip in used_ips:
-            continue
-        preferred.append(name)
-        source_counts[source] += 1
-        used_ips.add(ip)
-        if len(preferred) == 20:
-            break
-    for name in remainder:
+        return list(dict.fromkeys([*list(representatives.values())[:8], *eligible]))
+
+    primary_order, backup_order = latency_order(latency), latency_order(backup_latency)
+    reserved = min(4, len(backup_order))
+    for order, limit in ((primary_order, 20 - reserved), (backup_order, 20), (primary_order, 20)):
+        for name in order:
+            if len(preferred) >= limit:
+                break
+            ip = exits.get(identities[name], {}).get("exit_ip")
+            source = name.partition("|")[0]
+            if name in preferred or (ip and ip in used_ips):
+                continue
+            if source_counts[source] >= 12:
+                remainder.append(name)
+                continue
+            preferred.append(name)
+            source_counts[source] += 1
+            used_ips.add(ip)
+    for name in dict.fromkeys(remainder):
         if len(preferred) >= 20:
             break
         ip = exits.get(identities[name], {}).get("exit_ip")
-        if not ip or ip not in used_ips:
+        if name not in preferred and (not ip or ip not in used_ips):
             preferred.append(name)
             used_ips.add(ip)
     speeds = observations["speed"]
     download = []
     for name in fresh_nodes:
-        speed = speeds.get(identities[name])
-        if (speed and (speed["valid"] or speed.get("lower_rate"))
-                and speed["duration"] > 0 and 0 <= now - speed["observed_at"] < 48 * HOUR):
-            rate = speed["payload_bytes"] / speed["duration"] if speed["valid"] else speed["lower_rate"]
-            band = speed.get("band")
-            if band is None or not speed["valid"]:
-                band = speed_band(rate)
-            download.append((speed.get("target", 0), band, name,
-                             min(fresh[name], speed["observed_at"] + 48 * HOUR), rate))
+        if evidence := speed_evidence(speeds.get(identities[name]), now):
+            source, band, rate, observed = evidence
+            download.append((source, band, name, min(fresh[name], observed + 48 * HOUR), rate))
     download.sort(key=lambda row: (row[0], -row[1], row[2]))
     primary = [row for row in download if row[0] == 0]
     backup = [row for row in download if row[0] != 0]
     # Samples from different targets are not directly comparable. Reserve a backup slot.
     selected_download = primary[:5 if backup else 6] + backup[:max(1, 6 - len(primary))]
-    telegram = sorted((row for row in download if row[4] >= 2 * 1024**2 and identities[row[2]] in latency),
+    def telegram_order(samples):
+        return sorted((row for row in download if row[4] >= 2 * 1024**2 and identities[row[2]] in samples),
                       key=lambda row: (sum(state == "failed" for state in history[identities[row[2]]].values()),
-                                       latency[identities[row[2]]], row[2]))[:5]
+                                       samples[identities[row[2]]], row[2]))
+
+    primary_telegram, backup_telegram = telegram_order(latency), telegram_order(backup_latency)
+    telegram = primary_telegram[:5 if not backup_telegram else 4]
+    telegram += backup_telegram[:5 - len(telegram)]
     config = rendered_profile(candidate(bundle, nodes, {}, (), domain, geo_origin), preferred)
     service_deadlines = {}
     health = next(group for group in config["proxy-groups"] if group["name"] == DEFAULT)
     test = {key: health[key] for key in ("url", "interval", "lazy")} | {"expected-status": 204}
+    targets = observations.get("health_urls")
+    if targets:
+        test["url"] = targets[0]
+
+    def health_check(members):
+        # Use one common target per runtime group so a backup-only candidate
+        # does not immediately fail the very endpoint that omitted its sample.
+        return test | {"url": targets[1]} if targets and any(
+            identities[name] in backup_latency for name in members) else test
+
     auto_groups = []
     for group in config["proxy-groups"]:
         name = group["name"]
@@ -821,31 +886,32 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, incu
             service_deadlines[name] = members
             if members:
                 auto_name = f"{name} 自动"
-                auto = ai_shortlist(members, identities, exits, latency, history, (incumbents or {}).get(auto_name))
+                auto = ai_shortlist(members, identities, exits, latency, history, (incumbents or {}).get(auto_name),
+                                    backup_latency)
                 auto_groups.append({"name": auto_name, "type": "fallback", "hidden": True,
-                                    "proxies": auto, **test, "lazy": True})
+                                    "proxies": auto, **health_check(auto), "lazy": True})
                 service_deadlines[auto_name] = {node: members[node] for node in auto}
                 group["proxies"] = [auto_name, *members]
         elif name in {TELEGRAM_GROUP, DOWNLOAD_GROUP}:
             candidates = telegram if name == TELEGRAM_GROUP else selected_download
             service_deadlines[name] = {node: expiry for _, _, node, expiry, _ in candidates}
             group["type"] = "fallback"
-            group.update(test, lazy=True)
+            group.update(health_check(service_deadlines[name]), lazy=True)
             group["proxies"] = [*service_deadlines[name], DEFAULT]
         elif name == PREFERRED:
             service_deadlines[name] = {node: fresh[node] for node in preferred}
-            group.update(test, tolerance=50)
+            group.update(health_check(preferred), tolerance=50)
         elif name == BASE:
-            group["proxies"] = [node["name"] for node in nodes if node["name"] not in preferred] or ["REJECT"]
-            group.update(test, tolerance=50, lazy=True)
+            base = [node["name"] for node in nodes if node["name"] not in preferred]
+            group["proxies"] = base or ["REJECT"]
+            group.update(health_check(base), tolerance=50, lazy=True)
         elif name == DEFAULT:
-            group.update(test)
+            group.update(health_check(ordinary))
         elif name in FIXED_EXIT_GROUPS:
             group["proxies"] = [DEFAULT, *ordinary]
     config["proxy-groups"].extend(auto_groups)
     if "round" in observations:
-        ordinary, service_deadlines = display_labels(config, ordinary, service_deadlines,
-                                                     identities, exits, operators or {})
+        ordinary, service_deadlines = display_labels(config, ordinary, service_deadlines, regions, operators or {})
     profiles = derive_profiles(config, ROOT_DNS, PC_TUN_MTU)
     if PHONE in profiles:
         for group in profiles[PHONE]["proxy-groups"]:
@@ -1178,7 +1244,8 @@ def build_preview(args, *, native_after=None):
                                            batch=batch_receipt, exits=exits)
         eligibility = {**round_record, "records": [*round_record["records"], *(asdict(o) for o in native_ai)]}
         configs = guarded_pair(bundle, proxies, eligibility, args.domain, args.geo_origin,
-                               epoch_ms(), incumbents=incumbents, operators=source_operators(aliases))
+                               epoch_ms(), incumbents=incumbents, operators=source_operators(aliases),
+                               region_hints=source_regions(aliases))
         snapshots = {}
         for kind, (raw, wire) in configs.items():
             snapshots[raw["x-home-snapshot"]] = wire

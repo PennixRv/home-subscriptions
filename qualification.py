@@ -16,15 +16,27 @@ class Observation:
     result: Literal["success", "failed", "unknown"]
     exit_country: str | None = None
     exit_ip: str | None = None
+    exit_checks: dict[str, str] | None = None
 
 
-def qualified_deadlines(identities, observations, now, *, census_outage=False, current_round=None):
+def exit_region(evidence, hint=None):
+    """Return eligibility country and whether its country label needs an asterisk."""
+    if evidence and evidence.result == "failed":
+        return None, False
+    if evidence and evidence.exit_country and (evidence.exit_checks or evidence.exit_ip):
+        return evidence.exit_country, evidence.result != "success"
+    return hint, bool(hint)
+
+
+def qualified_deadlines(identities, observations, now, *, census_outage=False, current_round=None,
+                        region_hints=None):
     """Return ordinary, fresh and individual AI expiry sets for one input snapshot.
 
     Health and native unlock are independent: a recovered node may use an
     unexpired native unlock result, but cannot qualify while unreachable.
     """
     latest = {}
+    hints = region_hints or {}
     for item in observations:
         if (item.metric not in (*BUSINESS, "health", "exit") or
                 item.result not in {"success", "failed", "unknown"} or
@@ -54,17 +66,20 @@ def qualified_deadlines(identities, observations, now, *, census_outage=False, c
             continue
         fresh[name] = normal
         exit_evidence = latest.get((identity, "exit"))
+        if exit_evidence and exit_evidence.round_started != health.round_started:
+            # Do not use an earlier observation as authoritative in the current cycle.
+            exit_evidence = None
+        effective_country, _ = exit_region(exit_evidence, hints.get(name))
         for business, country in BUSINESS.items():
             item = latest.get((identity, business))
             if not item or item.result != "success":
                 continue
             expiry = min(normal, item.observed_at + 12 * HOUR)
             if country:
-                if (not exit_evidence or exit_evidence.result != "success"
-                        or not exit_evidence.exit_ip or exit_evidence.exit_country != country
-                        or exit_evidence.round_started != health.round_started):
+                if effective_country != country:
                     continue
-                expiry = min(expiry, exit_evidence.observed_at + 12 * HOUR)
+                if exit_evidence and exit_evidence.exit_country:
+                    expiry = min(expiry, exit_evidence.observed_at + 12 * HOUR)
             if now < expiry:
                 ai[business][name] = expiry
     return ordinary, fresh, ai

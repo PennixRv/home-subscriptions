@@ -78,6 +78,22 @@ class QualificationTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Invalid"):
             qualified_deadlines({}, [found("health", 3)], 2 * HOUR)
 
+    def test_upstream_hint_has_equal_country_eligibility_but_never_overrides_measurement(self):
+        now = 7 * HOUR
+        events = [found("health", 7), found("openai", 7), found("gemini", 7, "failed")]
+        for result, country, checks, eligible in (
+            ("unknown", None, {"trace": "timeout", "json": "http_429"}, True),
+            ("unknown", "SG", {"trace": "SG", "json": "http_429"}, False),
+            ("failed", None, {"trace": "US", "json": "SG"}, False),
+            ("success", "US", {"trace": "US", "json": "US"}, True),
+        ):
+            with self.subTest(result=result, country=country):
+                evidence = Observation("effective-path", "exit", now, now, result, country, None, checks)
+                _, _, groups = qualified_deadlines({"node": "effective-path"}, events + [evidence], now,
+                                                    region_hints={"node": "US"})
+                self.assertEqual("node" in groups["openai"], eligible)
+                self.assertFalse(groups["gemini"])
+
     def test_recovered_health_can_reuse_unexpired_native_unlock(self):
         nodes = {"node": "effective-path"}
         observations = [

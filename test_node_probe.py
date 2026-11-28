@@ -18,9 +18,10 @@ from node_probe import (
     measure_download,
     sample_speed,
     speed_band,
+    speed_evidence,
     validate_settings,
 )
-from qualification import Observation
+from qualification import HOUR, Observation
 from source_fetch import owns_listener
 
 NODE = {"name": "main", "server": "192.0.2.1", "port": 443, "type": "ss",
@@ -39,21 +40,31 @@ class Download(io.BytesIO):
 
 
 class ProbeTest(unittest.TestCase):
-    def test_exit_reflectors_must_agree_on_public_ip_and_country(self):
+    def test_exit_reflectors_distinguish_country_consensus_from_ip_consensus(self):
         targets = {"trace": "https://trace.test", "json": "https://geo.test"}
         trace = b"ip=8.8.8.8\nloc=US\ncolo=SIN\n"
         for geo, expected in (
-            (b'{"ip":"8.8.8.8","country_code":"US","success":true}', ("8.8.8.8", "US")),
-            (b'{"ip":"8.8.8.8","country_code":"SG","success":true}', None),
-            (b'{"ip":"8.8.4.4","country_code":"US","success":true}', None),
-            (b'{"ip":"8.8.8.8","country_code":"US","success":false}', None),
+            (b'{"ip":"8.8.8.8","country_code":"US","success":true}', ("success", "US", "8.8.8.8")),
+            (b'{"ip":"8.8.8.8","country_code":"SG","success":true}', ("failed", None, None)),
+            (b'{"ip":"2606:4700::1","country_code":"US","success":true}', ("success", "US", None)),
+            (b'{"ip":"8.8.8.8","country_code":"US","success":false}', ("unknown", "US", None)),
         ):
             with (self.subTest(geo=geo),
                   patch("node_probe.response", side_effect=[Download(trace), Download(geo)]) as request):
-                self.assertEqual(exit_probe(targets, 3000, 4), expected)
+                result = exit_probe(targets, 3000, 4)
+                self.assertEqual((result.result, result.country, result.ip), expected)
                 self.assertEqual([call.args[1] for call in request.call_args_list], [3000, 3000])
         with patch("node_probe.response", return_value=Download(b"ip=192.0.2.5\nloc=US\n")):
-            self.assertIsNone(exit_probe(targets, 3000, 4))
+            self.assertIsNone(exit_probe(targets, 3000, 4).country)
+
+    def test_exit_checks_second_source_after_first_rate_limit(self):
+        limited = Download(b"rate limited")
+        limited.status = 429
+        geo = Download(b'{"ip":"8.8.8.8","country_code":"US","success":true}')
+        with patch("node_probe.response", side_effect=[limited, geo]) as request:
+            result = exit_probe({"trace": "trace", "json": "geo"}, 3000, 4)
+        self.assertEqual(result.checks, {"trace": "http_429", "json": "US"})
+        self.assertEqual((result.country, result.ip, request.call_count), ("US", None, 2))
 
     def test_loopback_probe_listener_belongs_to_expected_process(self):
         with socket.socket() as listener:
@@ -97,14 +108,14 @@ class ProbeTest(unittest.TestCase):
         with patch("node_probe.small_probe", return_value=(429, 0.5)):
             self.assertEqual(health_probe(["https://health.test"], 3000, 3), ("unknown", None))
 
-    def test_latency_uses_primary_median_and_never_mixes_backup(self):
+    def test_latency_uses_primary_median_and_records_backup_separately(self):
         targets = ["https://primary.test", "https://backup.test"]
         with patch("node_probe.small_probe", side_effect=[(204, 0.9), (204, 0.01), (204, 0.2), (204, 0.3)]) as run:
-            self.assertEqual(health_probe(targets, 3000, 3), ("success", 0.3))
+            self.assertEqual(health_probe(targets, 3000, 3), ("success", (targets[0], 0.3)))
             self.assertEqual([call.args[0] for call in run.call_args_list],
                              [targets[0], targets[1], targets[0], targets[0]])
-        with patch("node_probe.small_probe", side_effect=[TimeoutError(), (204, 0.01)]):
-            self.assertEqual(health_probe(targets, 3000, 3), ("success", None))
+        with patch("node_probe.small_probe", side_effect=[TimeoutError(), (204, 0.01), (204, 0.2), (204, 0.3)]):
+            self.assertEqual(health_probe(targets, 3000, 3), ("success", (targets[1], 0.2)))
 
     def test_range_download_requires_the_pinned_total_size(self):
         payload = b"example"
@@ -137,7 +148,7 @@ class ProbeTest(unittest.TestCase):
 
     def test_round_with_failed_control_retains_success_but_not_false_node_failure(self):
         expected = lambda name, path, identity, settings, started: (
-            [Observation(identity, "health", started, started, "success")], 0.1,
+            [Observation(identity, "health", started, started, "success")], ("a", 0.1),
         )
         with (patch("node_probe.controlled_targets", side_effect=[["a", "b"], ["a"]]),
               patch("node_probe.collect_node", side_effect=expected)):
@@ -212,6 +223,16 @@ class ProbeTest(unittest.TestCase):
                 sample_speed(paths, {"a"}, settings, state)
                 self.assertEqual(state["a"]["band"], expected)
         self.assertEqual(state["a"]["valid_rate"], 256)
+
+    def test_speed_response_failure_preserves_original_expiry_but_bad_payload_does_not(self):
+        sample = {"observed_at": 47 * HOUR, "valid": False, "duration": 0,
+                  "target": 1, "reason": "response_timeout", "valid_at": HOUR, "valid_rate": 500, "band": 9}
+        self.assertEqual(speed_evidence(sample, 48 * HOUR), (1, 9, 500, HOUR))
+        self.assertIsNone(speed_evidence(sample, 49 * HOUR))
+        self.assertIsNone(speed_evidence(sample | {"reason": "wrong_payload"}, 48 * HOUR))
+        self.assertIsNone(speed_evidence(sample | {"transient_streak": 2}, 48 * HOUR))
+        valid = sample | {"valid": True, "duration": 2, "payload_bytes": 50, "band": 5}
+        self.assertEqual(speed_evidence(valid, 48 * HOUR), (1, 5, 25, 47 * HOUR))
 
     def test_probe_configuration_demands_independent_health_hosts(self):
         with self.assertRaisesRegex(ValueError, "independent"):
