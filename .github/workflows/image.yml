@@ -33,7 +33,7 @@ jobs:
           openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
             -addext subjectAltName=DNS:localhost,IP:127.0.0.1 \
             -keyout "$fixture/key.pem" -out "$fixture/cert.pem"
-          docker run --rm --network none --entrypoint python3 \
+          docker run --rm --network none --user "$(id -u):$(id -g)" --entrypoint python3 \
             --mount "type=bind,src=$fixture,dst=/fixture,readonly" \
             --mount "type=bind,src=$PWD/smoke_node_probe.py,dst=/app/smoke_node_probe.py,readonly" \
             home-subscriptions:local -W error::ResourceWarning /app/smoke_node_probe.py /fixture/cert.pem /fixture/key.pem
