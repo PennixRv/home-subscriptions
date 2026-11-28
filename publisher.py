@@ -62,6 +62,7 @@ TELEGRAM_GROUP = "💬 Telegram"
 DOWNLOAD_GROUP = "📥 代理下载"
 AI = {"🤖 ChatGPT", "🤖 Claude", "🤖 Gemini"}
 AI_SERVICE = {"🤖 ChatGPT": "openai", "🤖 Claude": "claude", "🤖 Gemini": "gemini"}
+FIXED_EXIT_GROUPS = {"💳 支付", "🎬 媒体"}
 UNMANAGED_FILTERS = ["ip_blacklist", "delay_time", "min_speed", "country_whitelist", "country_blacklist", "node_name_rule", "node_name_preprocess", "node_name_whitelist", "node_name_blacklist", "tag_whitelist", "tag_blacklist", "protocol_whitelist", "protocol_blacklist", "deduplication_rule", "max_fraud_score", "only_residential", "only_native", "residential_type", "ip_type", "quality_status", "unlock_provider", "unlock_status", "unlock_keyword", "unlock_rules"]
 
 
@@ -530,9 +531,18 @@ def guarded_template(profile, node_until, group_until):
            for name, expiries in group_until.items()):
         raise ValueError("Unexpected group eligibility entry")
     for name in AI & set(groups_by_name):
-        members = groups_by_name[name]["proxies"]
-        if members != ["REJECT"] and (not members or
-                set(members) != set(group_until.get(name, {}))):
+        root = groups_by_name[name]
+        members = root["proxies"]
+        expiry = group_until.get(name, {})
+        auto_name = f"{name} 自动"
+        if auto_name in groups_by_name:
+            auto = groups_by_name[auto_name]
+            leaves = members[1:]
+            if (root["type"] != "select" or members[:1] != [auto_name] or not leaves
+                    or auto["type"] != "fallback" or auto["proxies"] != leaves
+                    or set(leaves) != set(expiry) or group_until.get(auto_name) != expiry):
+                raise ValueError("Strict groups require the same eligible nodes on both paths")
+        elif members != ["REJECT"] and (not members or set(members) != set(expiry)):
             raise ValueError("Strict groups require individual eligible node members")
     for group in groups_by_name.values():
         if not group["proxies"] or any(group.get(k) for k in ("use", "include-all", "include-all-proxies",
@@ -577,6 +587,27 @@ def guarded_script(snapshots):
     ) + ";\n"
 
 
+def label_exits(config, ordinary, deadlines, identities, exits):
+    """Keep numbering and evidence independent of the rendered country label."""
+    labels = {}
+    for name in ordinary:
+        match = re.fullmatch(r"([DL])\|[A-Z]{2}\|([0-9]+)", name)
+        if match:
+            country = exits.get(identities[name], {}).get("exit_country")
+            labels[name] = f"{match[1]}|{country or 'ZZ'}|{match[2]}"
+    if len({labels.get(name, name) for name in ordinary}) != len(ordinary):
+        raise ValueError("Exit labels collide with an existing stable number")
+    for node in config["proxies"]:
+        for key in ("name", "dialer-proxy"):
+            if node.get(key) in labels:
+                node[key] = labels[node[key]]
+    for group in config["proxy-groups"]:
+        group["proxies"] = [labels.get(member, member) for member in group["proxies"]]
+    return ({labels.get(name, name): until for name, until in ordinary.items()},
+            {group: {labels.get(name, name): until for name, until in members.items()}
+             for group, members in deadlines.items()})
+
+
 def guarded_pair(bundle, proxies, observations, domain, geo_origin, now):
     paths = explicit_paths(proxies)
     identities = {name: value[1] for name, value in paths.items()}
@@ -589,8 +620,34 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now):
     nodes = [node for node in proxies if node["name"] in ordinary]
     fresh_nodes = set(ordinary) & set(fresh)
     latency = observations.get("latencies", {})
-    preferred = sorted((name for name in fresh_nodes if identities[name] in latency),
-                       key=lambda name: (latency[identities[name]], name))
+    exits = {item["identity"]: item for item in observations["records"]
+             if item["metric"] == "exit" and item["result"] == "success"
+             and item["round_started"] == observations.get("round")}
+    preferred = []
+    used_ips = set()
+    source_counts = Counter()
+    remainder = []
+    for name in sorted((name for name in fresh_nodes if identities[name] in latency),
+                       key=lambda name: (latency[identities[name]], name)):
+        ip = exits.get(identities[name], {}).get("exit_ip")
+        source = name.partition("|")[0]
+        if source_counts[source] >= 14:
+            remainder.append(name)
+            continue
+        if ip and ip in used_ips:
+            continue
+        preferred.append(name)
+        source_counts[source] += 1
+        used_ips.add(ip)
+        if len(preferred) == 20:
+            break
+    for name in remainder:
+        if len(preferred) >= 20:
+            break
+        ip = exits.get(identities[name], {}).get("exit_ip")
+        if not ip or ip not in used_ips:
+            preferred.append(name)
+            used_ips.add(ip)
     speeds = observations["speed"]
     download = []
     for name in fresh_nodes:
@@ -608,23 +665,49 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now):
     config = rendered_profile(candidate(bundle, nodes, {}, (), domain, geo_origin), preferred)
     service_deadlines = {}
     health = next(group for group in config["proxy-groups"] if group["name"] == DEFAULT)
+    test = {key: health[key] for key in ("url", "interval", "lazy")} | {"expected-status": 204}
+    auto_groups = []
     for group in config["proxy-groups"]:
         name = group["name"]
         if name in AI_SERVICE:
-            members = {node: expiry for node, expiry in businesses[AI_SERVICE[name]].items()
+            members = {node: businesses[AI_SERVICE[name]][node]
+                       for node in sorted(businesses[AI_SERVICE[name]],
+                           key=lambda value: (value.split("|")[0], int(value.rsplit("|", 1)[-1])
+                                              if value.rsplit("|", 1)[-1].isdigit() else 0, value))
                        if node in ordinary}
-            group["proxies"] = sorted(members) or ["REJECT"]
             service_deadlines[name] = members
+            if members:
+                auto_name = f"{name} 自动"
+                auto_groups.append({"name": auto_name, "type": "fallback", "hidden": True,
+                                    "proxies": list(members), **test, "lazy": True})
+                service_deadlines[auto_name] = members
+                group["proxies"] = [auto_name, *members]
         elif name in {TELEGRAM_GROUP, DOWNLOAD_GROUP}:
             service_deadlines[name] = {node: expiry for _, _, node, expiry in download}
             group["type"] = "fallback"
-            group.update({key: health[key] for key in ("url", "interval", "lazy")})
+            group.update(test, lazy=True)
             group["proxies"] = [*service_deadlines[name], DEFAULT]
         elif name == PREFERRED:
             service_deadlines[name] = {node: fresh[node] for node in preferred}
+            group.update(test, tolerance=50)
+        elif name == BASE:
+            group["proxies"] = [node["name"] for node in nodes if node["name"] not in preferred] or ["REJECT"]
+            group.update(test, tolerance=50, lazy=True)
+        elif name == DEFAULT:
+            group.update(test)
+        elif name in FIXED_EXIT_GROUPS:
+            group["proxies"] = [DEFAULT, *ordinary]
+    config["proxy-groups"].extend(auto_groups)
+    if "round" in observations:
+        ordinary, service_deadlines = label_exits(config, ordinary, service_deadlines, identities, exits)
+    profiles = derive_profiles(config, ROOT_DNS, PC_TUN_MTU)
+    if PHONE in profiles:
+        for group in profiles[PHONE]["proxy-groups"]:
+            if "interval" in group:
+                group["interval"] = 600
     return {
         kind: guarded_template(profile, ordinary, service_deadlines)
-        for kind, profile in derive_profiles(config, ROOT_DNS, PC_TUN_MTU).items()
+        for kind, profile in profiles.items()
     }
 
 
@@ -922,7 +1005,8 @@ def build_preview(args):
     (proxies, _, _, aliases), registry, source_state = prepare_inventory(enabled_airports())
     path = HOME / "guarded-observations.json"
     previous = json.loads(path.read_bytes()) if path.exists() else {}
-    stamp = snapshot_stamp(args.probes)
+    # Exit results never carry into a later round; adding reflectors does not reset throughput rotation.
+    stamp = snapshot_stamp({key: value for key, value in args.probes.items() if key != "exit"})
     if previous.get("probe_settings") != stamp:
         previous = {}
     round_record = collect_round(proxies, args.probes, previous)

@@ -7,5 +7,14 @@
   "sources": {"D": "source-a", "L": "source-b"},
   "inventory_cidr": "192.0.2.10/32",
   "dns_overrides": {"openclash": {}, "flclash": {}, "flclash-phone": {}},
-  "pc_tun_mtu": 1500
+  "pc_tun_mtu": 1500,
+  "probes": {
+    "health": ["https://health1.example.org/generate_204", "https://health2.example.net/generate_204"],
+    "exit": {
+      "trace": "https://trace.example.net/cdn-cgi/trace",
+      "json": "https://geo.example.org/ip"
+    },
+    "timeout": 6,
+    "concurrency": 6
+  }
 }

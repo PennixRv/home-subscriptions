@@ -22,7 +22,8 @@ python3 smoke_compose.py
 
 ## 受保护候选与发布
 
-- `guarded-preview` 读取受限原生节点清单、私有 `probes` 配置和 `home-rules` 当前批次。候选和诊断载荷只写入私有发布状态，不改现役订阅。`probes` 至少指定两个独立 HTTPS 健康检查地址、请求 `timeout` 和 `concurrency`。AI 解锁直接使用 SublinkPro 对各项服务返回的 `available`，不另探测服务登录或发起业务请求。节点还须通过健康检查；ChatGPT、Gemini 只纳入原生检测地区为 `US` 的节点，Claude 不限地区。
+- `guarded-preview` 读取受限原生节点清单、私有 `probes` 配置和 `home-rules` 当前批次。候选和诊断载荷只写入私有发布状态，不改现役订阅。`probes` 至少指定两个独立 HTTPS 健康检查地址、请求 `timeout` 和 `concurrency`。AI 解锁只采用 SublinkPro 对各业务返回的 `available`。ChatGPT、Gemini 还要求同一代理路径在健康检测同轮经两个独立 HTTPS 出口观测站确认同一公网 IP、同为 `US`；缺少 `probes.exit`、无证或冲突均不准入。`trace` 端点返回 `ip`、`loc` 键值行，`json` 端点返回含 `ip`、`country_code`、`success: true` 的对象。Claude 不设地区门槛，发布器不发起任何 AI 业务请求。
+- 导出的节点保留来源和稳定编号，国家代码取当前已验证出口；`ZZ` 表示该轮地区没有确证。国家代码改变时，按名称保存手选的客户端可能重置选择；只能在新组中重新选择仍有资格的同一编号。没有资格的旧名称不能恢复。
 - 正式采样使用实际 `publisher` Compose 网络及其 DNS 配置。宿主网络或其他网桥的探测结果只作对照，不能据此把节点从候选移除。异常大批失败时，先在相同节点上复核预定网络和两路健康目标。
 - 延迟采用同一主地址最多三次成功的 HTTPS `204` 响应时间中位数，包含建连、TLS 和等待响应头的时间。只有备用地址成功时，仅确认节点连通，不使用备用地址的延迟参与排序。
 - 启用 `speed` 时用 `size`、`count`、`budget` 限制单次字节数、当轮节点数和总预算。定时模式共享 `window_seconds`（响应头之后的采样秒数）、`minimum_bytes`（有效样本所需的最少字节数）和 `timeout`（等待响应头的预算）。`size` 和 `minimum_bytes` 均为 64 KiB 的整数倍；每个源配置 `url` 和按偏移顺序排列的 `block_sha256`，每 64 KiB 一项。部署前使用独立对照获取并核验固定对象的分块摘要，不从待测节点生成摘要。使用 HTTP 范围请求时配置该对象的完整 `file_size`；固定大小旧模式仍用 `sha256` 和 `minimum_seconds`，不与定时模式混用。

@@ -1,4 +1,4 @@
-"""Combine fresh path health with the current native AI unlock results."""
+"""Combine fresh path health, independently observed exits, and native AI unlock."""
 
 from dataclasses import dataclass
 from typing import Literal
@@ -15,6 +15,7 @@ class Observation:
     observed_at: int
     result: Literal["success", "failed", "unknown"]
     exit_country: str | None = None
+    exit_ip: str | None = None
 
 
 def qualified_deadlines(identities, observations, now, *, census_outage=False):
@@ -25,11 +26,11 @@ def qualified_deadlines(identities, observations, now, *, census_outage=False):
     """
     latest = {}
     for item in observations:
-        if (item.metric not in (*BUSINESS, "health") or
+        if (item.metric not in (*BUSINESS, "health", "exit") or
                 item.result not in {"success", "failed", "unknown"} or
                 not 0 < item.round_started <= item.observed_at <= now):
             raise ValueError("Invalid verified observation")
-        if item.result == "unknown":
+        if item.result == "unknown" and item.metric != "exit":
             continue
         key = (item.identity, item.metric)
         previous = latest.get(key)
@@ -52,11 +53,18 @@ def qualified_deadlines(identities, observations, now, *, census_outage=False):
         if now >= normal:
             continue
         fresh[name] = normal
+        exit_evidence = latest.get((identity, "exit"))
         for business, country in BUSINESS.items():
             item = latest.get((identity, business))
-            if not item or item.result != "success" or (country and item.exit_country != country):
+            if not item or item.result != "success":
                 continue
             expiry = min(normal, item.observed_at + 12 * HOUR)
+            if country:
+                if (not exit_evidence or exit_evidence.result != "success"
+                        or not exit_evidence.exit_ip or exit_evidence.exit_country != country
+                        or exit_evidence.round_started != health.round_started):
+                    continue
+                expiry = min(expiry, exit_evidence.observed_at + 12 * HOUR)
             if now < expiry:
                 ai[business][name] = expiry
     return ordinary, fresh, ai

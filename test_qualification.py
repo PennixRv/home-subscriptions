@@ -3,9 +3,9 @@ import unittest
 from qualification import HOUR, Observation, qualified_deadlines
 
 
-def found(metric, hour, result="success", country=None, *, identity="effective-path", offset=0):
+def found(metric, hour, result="success", country=None, *, identity="effective-path", offset=0, ip=None):
     stamp = hour * HOUR
-    return Observation(identity, metric, stamp, stamp + offset, result, country)
+    return Observation(identity, metric, stamp, stamp + offset, result, country, ip)
 
 
 class QualificationTest(unittest.TestCase):
@@ -37,9 +37,10 @@ class QualificationTest(unittest.TestCase):
         nodes = {"node": "effective-path"}
         events = [
             found("health", 5),
+            found("exit", 5, country="US", ip="8.8.8.8"),
             found("openai", 5, country="US"),
             found("gemini", 5, country="US"),
-            found("gemini", 11, country="SG"),
+            found("gemini", 11, "failed"),
             found("claude", 5),
         ]
         _, _, ai = qualified_deadlines(nodes, events, 12 * HOUR)
@@ -48,6 +49,20 @@ class QualificationTest(unittest.TestCase):
         _, _, ai = qualified_deadlines(nodes, events, 12 * HOUR)
         self.assertFalse(ai["openai"])
         self.assertEqual(ai["claude"], {"node": 17 * HOUR})
+
+    def test_native_us_label_never_substitutes_for_current_path_exit(self):
+        nodes = {"node": "effective-path"}
+        events = [found("health", 8), found("openai", 7, country="US"), found("claude", 7)]
+        for evidence in ([], [found("exit", 7, country="US", ip="8.8.8.8")],
+                         [found("exit", 8, country="SG", ip="8.8.8.8")],
+                         [found("exit", 8, country="US")],
+                         [found("exit", 8, country="US", ip="8.8.8.8", identity="other")],
+                         [found("exit", 8, country="US", ip="8.8.8.8"),
+                          found("exit", 8, "unknown", offset=1)]):
+            ordinary, _, ai = qualified_deadlines(nodes, events + evidence, 9 * HOUR)
+            self.assertIn("node", ordinary)
+            self.assertNotIn("node", ai["openai"])
+            self.assertIn("node", ai["claude"])
 
     def test_inconsistent_or_future_observations_fail_validation(self):
         with self.assertRaisesRegex(ValueError, "Conflicting"):
@@ -64,6 +79,6 @@ class QualificationTest(unittest.TestCase):
         ordinary, _, ai = qualified_deadlines(nodes, observations, 7 * HOUR)
         self.assertNotIn("node", ordinary)
         self.assertFalse(ai["openai"])
-        observations.append(found("health", 8))
+        observations.extend([found("health", 8), found("exit", 8, country="US", ip="8.8.8.8")])
         self.assertIn("node", qualified_deadlines(nodes, observations, 8 * HOUR)[2]["openai"])
         self.assertFalse(qualified_deadlines(nodes, observations, 13 * HOUR)[2]["openai"])

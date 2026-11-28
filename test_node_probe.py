@@ -12,6 +12,7 @@ from node_probe import (
     DOWNLOAD_BLOCK,
     Throughput,
     collect_round,
+    exit_probe,
     explicit_paths,
     health_probe,
     measure_download,
@@ -38,6 +39,22 @@ class Download(io.BytesIO):
 
 
 class ProbeTest(unittest.TestCase):
+    def test_exit_reflectors_must_agree_on_public_ip_and_country(self):
+        targets = {"trace": "https://trace.test", "json": "https://geo.test"}
+        trace = b"ip=8.8.8.8\nloc=US\ncolo=SIN\n"
+        for geo, expected in (
+            (b'{"ip":"8.8.8.8","country_code":"US","success":true}', ("8.8.8.8", "US")),
+            (b'{"ip":"8.8.8.8","country_code":"SG","success":true}', None),
+            (b'{"ip":"8.8.4.4","country_code":"US","success":true}', None),
+            (b'{"ip":"8.8.8.8","country_code":"US","success":false}', None),
+        ):
+            with (self.subTest(geo=geo),
+                  patch("node_probe.response", side_effect=[Download(trace), Download(geo)]) as request):
+                self.assertEqual(exit_probe(targets, 3000, 4), expected)
+                self.assertEqual([call.args[1] for call in request.call_args_list], [3000, 3000])
+        with patch("node_probe.response", return_value=Download(b"ip=192.0.2.5\nloc=US\n")):
+            self.assertIsNone(exit_probe(targets, 3000, 4))
+
     def test_loopback_probe_listener_belongs_to_expected_process(self):
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))

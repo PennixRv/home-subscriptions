@@ -7,6 +7,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict, dataclass
+from ipaddress import ip_address
 from math import frexp
 from os import dup
 from socket import SHUT_RDWR, socket
@@ -131,6 +132,36 @@ def small_probe(url, port, timeout):
         return message.status, monotonic() - start
 
 
+def exit_probe(targets, port, timeout):
+    """Require both HTTPS reflectors to observe the same public exit and country."""
+    opinions = []
+    for format, keys in (("trace", ("ip", "loc")), ("json", ("ip", "country_code"))):
+        try:
+            with response(targets[format], port, timeout) as message:
+                body = message.read(8193)
+                if message.status != 200 or len(body) > 8192:
+                    return None
+            if format == "trace":
+                pairs = [line.split("=", 1) for line in body.decode().splitlines() if "=" in line]
+                data = dict(pairs)
+                if any(sum(k == key for k, _ in pairs) != 1 for key in keys):
+                    return None
+            else:
+                data = json.loads(body)
+                if not isinstance(data, dict) or data.get("success") is not True:
+                    return None
+            ip, country = (data[key] for key in keys)
+            if not isinstance(ip, str) or not isinstance(country, str):
+                return None
+            ip = ip_address(ip)
+            if not ip.is_global or ip.is_multicast or not re.fullmatch(r"[A-Z]{2}", country):
+                return None
+            opinions.append((str(ip), country))
+        except (ValueError, KeyError, OSError, http.client.HTTPException):
+            return None
+    return opinions[0] if opinions[0] == opinions[1] else None
+
+
 @dataclass(frozen=True)
 class Throughput:
     payload_bytes: int
@@ -245,7 +276,13 @@ def collect_node(name, path, identity, settings, started):
     with core_tunnel({"proxies": path, "rules": [f"MATCH,{name}"],
                       "ipv6": False, "hosts": {}}) as port:
         health, latency = health_probe(settings["health"], port, settings["timeout"])
-        return [Observation(identity, "health", started, epoch_ms(), health)], latency
+        observations = [Observation(identity, "health", started, epoch_ms(), health)]
+        if health == "success" and "exit" in settings:
+            result = exit_probe(settings["exit"], port, settings["timeout"])
+            ip, country = result or (None, None)
+            observations.append(Observation(identity, "exit", started, epoch_ms(),
+                                            "success" if result else "unknown", country, ip))
+        return observations, latency
 
 
 def control_healthy(settings):
@@ -366,13 +403,19 @@ def validate_settings(settings):
 
     if not isinstance(settings, dict) or not {"health", "timeout", "concurrency"} <= set(settings):
         raise ValueError("Missing health probe settings")
-    if set(settings) - {"health", "timeout", "concurrency", "speed"}:
+    if set(settings) - {"health", "timeout", "concurrency", "exit", "speed"}:
         raise ValueError("Unknown probe settings")
     if (type(settings["concurrency"]) is not int or not 1 <= settings["concurrency"] <= 12
             or not 1 <= settings["timeout"] <= 30):
         raise ValueError("Invalid probe limits")
     if len(settings["health"]) != 2 or len({url(x, "health") for x in settings["health"]}) != 2:
         raise ValueError("Health controls require two independent hosts")
+    if "exit" in settings:
+        targets = settings["exit"]
+        if (not isinstance(targets, dict) or set(targets) != {"trace", "json"}
+                or any(not isinstance(target, str) for target in targets.values())
+                or len({url(x, "exit") for x in targets.values()}) != 2):
+            raise ValueError("Exit evidence requires two independent HTTPS hosts")
     if "speed" in settings:
         speed = settings["speed"]
         if (type(speed["budget"]) is not int or not speed["size"] <= speed["budget"] <= 4 * 1024 ** 3

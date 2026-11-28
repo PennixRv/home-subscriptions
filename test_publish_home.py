@@ -81,13 +81,16 @@ class ProfileTest(unittest.TestCase):
         for index, node in enumerate(nodes):
             events.append(Observation(paths[node["name"]][1], "health", stamp, stamp,
                                       "failed" if index == 1 else "success"))
+            events.append(Observation(paths[node["name"]][1], "exit", stamp, stamp,
+                                      "success", "US", "8.8.8.8"))
         state = {"outage": False, "speed": {}, "records": [asdict(event) for event in events]}
         for raw, wire in publisher.guarded_pair(rule_bundle(), nodes, state, "home.test",
                                                  "https://geo.home.test", stamp).values():
             actual = publisher.guarded_at(raw, wire, stamp)
             self.assertEqual(group(actual, "🤖 ChatGPT")["proxies"], ["REJECT"])
-            self.assertEqual(group(actual, "🤖 Gemini")["proxies"], [NODE["name"]])
-            self.assertEqual(group(actual, "🤖 Claude")["proxies"], [NODE["name"]])
+            for name in ("🤖 Gemini", "🤖 Claude"):
+                self.assertEqual(group(actual, name)["proxies"], [f"{name} 自动", NODE["name"]])
+                self.assertEqual(group(actual, f"{name} 自动")["proxies"], [NODE["name"]])
         members["raw-0"] = node_row(0, openai=("available", "us"), gemini=("available", "JP"))
         actual = publisher.native_ai_observations(nodes, aliases, members, now)
         self.assertTrue(any(o.metric == "openai" and o.exit_country == "US" and o.result == "success"
@@ -99,8 +102,9 @@ class ProfileTest(unittest.TestCase):
         a, b = (paths[node["name"]][1] for node in (NODE, OTHER))
         events = [Observation(a, "health", now, now, "success"),
                   Observation(b, "health", now, now, "failed"),
+                  Observation(a, "exit", now, now, "success", "US", "8.8.8.8"),
                   Observation(a, "openai", now, now, "success", "US"),
-                  Observation(a, "gemini", now, now, "success", "SG")]
+                  Observation(a, "gemini", now, now, "failed", "SG")]
         state = {"records": [asdict(event) for event in events], "outage": False,
                  "speed": {a: {"observed_at": now, "payload_bytes": 1024, "duration": 1.0, "valid": True}}}
         bundle = rule_bundle()
@@ -113,7 +117,8 @@ class ProfileTest(unittest.TestCase):
             good = yaml.safe_load(js_render(raw, now, script))
             self.assertEqual(good["proxies"], [NODE])
             self.assertEqual(group(good, publisher.MANUAL)["proxies"], [NODE["name"]])
-            self.assertEqual(group(good, "🤖 ChatGPT")["proxies"], [NODE["name"]])
+            self.assertEqual(group(good, "🤖 ChatGPT")["proxies"], ["🤖 ChatGPT 自动", NODE["name"]])
+            self.assertEqual(group(good, "🤖 ChatGPT 自动")["proxies"], [NODE["name"]])
             self.assertEqual(group(good, "🤖 Gemini")["proxies"], ["REJECT"])
             self.assertEqual(group(good, publisher.TELEGRAM_GROUP)["proxies"], [NODE["name"], publisher.DEFAULT])
             self.assertEqual(group(good, publisher.DOWNLOAD_GROUP)["proxies"], [NODE["name"], publisher.DEFAULT])
@@ -121,6 +126,7 @@ class ProfileTest(unittest.TestCase):
             expired = yaml.safe_load(js_render(raw, now + 12 * HOUR, script))
             self.assertEqual(expired["proxies"], [])
             self.assertEqual(group(expired, publisher.DEFAULT)["proxies"], ["REJECT"])
+            self.assertEqual(group(expired, "🤖 ChatGPT")["proxies"], ["REJECT"])
 
     def test_download_selection_keeps_tied_fast_candidates_but_not_slow_ones(self):
         now = 6 * HOUR
@@ -140,6 +146,29 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual(group(config, publisher.TELEGRAM_GROUP)["proxies"],
                          [node["name"] for node in nodes[:6]] + [publisher.DEFAULT])
         self.assertIn(nodes[-1]["name"], group(config, publisher.MANUAL)["proxies"])
+
+    def test_verified_exit_relabels_all_refs_without_changing_path_identity(self):
+        now = 6 * HOUR
+        nodes = [NODE, OTHER | {"dialer-proxy": NODE["name"]}]
+        identities = {name: path[1] for name, path in explicit_paths(nodes).items()}
+        records = [Observation(i, "health", now, now, "success") for i in identities.values()]
+        records += [Observation(identities[NODE["name"]], "exit", now, now, "success", "SG", "8.8.8.8"),
+                    Observation(identities[NODE["name"]], "openai", now, now, "success", "US"),
+                    Observation(identities[NODE["name"]], "claude", now, now, "success")]
+        state = {"records": [asdict(item) for item in records], "outage": False, "round": now,
+                 "speed": {}, "latencies": {identities[NODE["name"]]: 0.1}}
+        raw, wire = publisher.guarded_pair(rule_bundle(), nodes, state, "home.test",
+                                            "https://geo.home.test", now)["openclash"]
+        config = publisher.guarded_at(raw, wire, now)
+        parent, child = config["proxies"]
+        self.assertEqual(parent["name"], NODE["name"].replace("|US|", "|SG|"))
+        self.assertEqual(child["name"], OTHER["name"].replace("|US|", "|ZZ|"))
+        self.assertEqual(child["dialer-proxy"], parent["name"])
+        self.assertEqual(set(identities.values()), {path[1] for path in explicit_paths(config["proxies"]).values()})
+        self.assertEqual(group(config, publisher.PREFERRED)["proxies"], [parent["name"]])
+        self.assertEqual(group(config, publisher.BASE)["proxies"], [child["name"]])
+        self.assertEqual(group(config, "🤖 ChatGPT")["proxies"], ["REJECT"])
+        self.assertEqual(group(config, "🤖 Claude 自动")["proxies"], [parent["name"]])
 
     def test_guarded_native_template_does_not_export_unrendered_or_expired_nodes(self):
         direct = publisher.DIRECT_GROUP
