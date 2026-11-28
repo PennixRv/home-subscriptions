@@ -19,6 +19,7 @@ from pathlib import Path
 from shutil import copyfile
 from tempfile import TemporaryDirectory
 from time import time_ns
+from unicodedata import normalize
 from urllib.parse import urlencode, urlsplit
 from urllib.request import (
     HTTPRedirectHandler,
@@ -641,12 +642,52 @@ def guarded_script(snapshots):
     ) + ";\n"
 
 
-def stable_node_name(name):
-    return re.sub(r"^([DL])\|[A-Z]{2}\|([0-9]+)$", r"\1|\2", name)
+OPERATORS = {"移动": "移动", "联通": "联通", "电信": "电信",
+             "CMCC": "移动", "CUCC": "联通", "CTCC": "电信"}
+OPERATOR_TOKEN = re.compile(r"(?:中国)?(?:移动|联通|电信)|(?<![A-Z0-9])(?:CMCC|CUCC|CTCC)(?![A-Z0-9])")
+OPERATOR_MARK = re.compile(rf"三网(?:通用|通)?|(?:{OPERATOR_TOKEN.pattern})(?:[\s+&/、,·_-]*(?:{OPERATOR_TOKEN.pattern}))*")
+OPERATOR_SUFFIX = ("推荐", "适用", "通用", "优选", "优化", "专线", "直连", "线路", "可用", "友好", "家宽")
+OPERATOR_NEGATIVE = ("不支持", "不适用", "不推荐", "不适合", "不可用", "不走", "禁止", "排除", "非")
 
 
-def stable_labels(config, ordinary, deadlines):
-    labels = {name: stable_node_name(name) for name in ordinary}
+def operator_hint(original_name):
+    """Interpret only unambiguous positive annotations in the original name."""
+    text = normalize("NFKC", original_name).upper().translate(str.maketrans("國動聯電網", "国动联电网"))
+    hints = set()
+    for mark in OPERATOR_MARK.finditer(text):
+        prefix, suffix = text[:mark.start()], text[mark.end():]
+        before, after = prefix.rstrip(), suffix.lstrip()
+        if before.endswith(OPERATOR_NEGATIVE) or after.startswith(OPERATOR_NEGATIVE):
+            return ""
+        # An unqualified substring in prose (e.g. “适配移动端”) is not an operator annotation.
+        if re.match(r"[\u3400-\u9fff]", suffix) and not after.startswith(OPERATOR_SUFFIX):
+            continue
+        if (re.search(r"[\u3400-\u9fff]$", prefix) and not after.startswith(OPERATOR_SUFFIX)
+                and not before.endswith(("适用", "适合", "推荐", "支持", "仅", "仅限"))):
+            continue
+        carriers = {"移动", "联通", "电信"} if mark[0].startswith("三网") else {
+            OPERATORS[token.removeprefix("中国")] for token in OPERATOR_TOKEN.findall(mark[0])}
+        hints.add("三网" if len(carriers) == 3 else "".join(c for c in ("移动", "联通", "电信") if c in carriers))
+    return next(iter(hints)) if len(hints) == 1 else ""
+
+
+def source_operators(aliases):
+    by_name = {}
+    for original, name in aliases.items():
+        if hint := operator_hint(original):
+            by_name.setdefault(name, set()).add(hint)
+    return {name: next(iter(hints)) for name, hints in by_name.items() if len(hints) == 1}
+
+
+def display_labels(config, ordinary, deadlines, identities, exits, operators):
+    labels = {}
+    for name in ordinary:
+        match = re.fullmatch(r"([DL])\|(?:[A-Z]{2}\|)?([0-9]+)", name)
+        if match:
+            country = exits.get(identities[name], {}).get("exit_country")
+            region = country if isinstance(country, str) and re.fullmatch("[A-Z]{2}", country) else "ZZ"
+            hint = operators.get(name)
+            labels[name] = "|".join(part for part in (match[1], region, hint, match[2]) if part)
     if len({labels.get(name, name) for name in ordinary}) != len(ordinary):
         raise ValueError("Exit labels collide with an existing stable number")
     for node in config["proxies"]:
@@ -691,7 +732,7 @@ def ai_shortlist(members, identities, exits, latencies, history, incumbent):
     return ordered
 
 
-def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, incumbents=None):
+def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, incumbents=None, operators=None):
     paths = explicit_paths(proxies)
     identities = {name: value[1] for name, value in paths.items()}
     ordinary, fresh, businesses = qualified_deadlines(
@@ -803,7 +844,8 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, incu
             group["proxies"] = [DEFAULT, *ordinary]
     config["proxy-groups"].extend(auto_groups)
     if "round" in observations:
-        ordinary, service_deadlines = stable_labels(config, ordinary, service_deadlines)
+        ordinary, service_deadlines = display_labels(config, ordinary, service_deadlines,
+                                                     identities, exits, operators or {})
     profiles = derive_profiles(config, ROOT_DNS, PC_TUN_MTU)
     if PHONE in profiles:
         for group in profiles[PHONE]["proxy-groups"]:
@@ -1136,7 +1178,7 @@ def build_preview(args, *, native_after=None):
                                            batch=batch_receipt, exits=exits)
         eligibility = {**round_record, "records": [*round_record["records"], *(asdict(o) for o in native_ai)]}
         configs = guarded_pair(bundle, proxies, eligibility, args.domain, args.geo_origin,
-                               epoch_ms(), incumbents=incumbents)
+                               epoch_ms(), incumbents=incumbents, operators=source_operators(aliases))
         snapshots = {}
         for kind, (raw, wire) in configs.items():
             snapshots[raw["x-home-snapshot"]] = wire

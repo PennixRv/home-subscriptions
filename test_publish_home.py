@@ -59,6 +59,32 @@ process.stdout.write(s.subMod(input, "clash"));""",
 
 
 class ProfileTest(unittest.TestCase):
+    def test_source_operator_hints_are_positive_explicit_and_canonical(self):
+        for original, hint in {
+            "香港 [移动]": "移动",
+            "台湾（中國聯通）": "联通",
+            "日本｜电信": "电信",
+            "美国 01 · 联通／移动推荐": "移动联通",
+            "香港06电信移动联通推荐": "三网",
+            "香港 02 电信联通移动推荐": "三网",
+            "新加坡 [三网推荐]": "三网",
+            "东京 三网通": "三网",
+            "美国 [CUCC+CTCC]": "联通电信",
+            "日本 [中国移动＋中国电信]": "移动电信",
+            "适配移动端": "",
+            "美国 不适用电信": "",
+            "美国 联通推荐，不支持电信": "",
+            "美国 3XCTCC": "",
+            "美国 家宽": "",
+        }.items():
+            with self.subTest(original=original):
+                self.assertEqual(publisher.operator_hint(original), hint)
+        self.assertEqual(publisher.source_operators({
+            "节点 [移动]": "D|US|1", "节点 [联通]": "D|US|1",
+            "节点 [电信联通推荐]": "D|SG|2", "别名 [联通+电信]": "D|SG|2",
+            "不含标注的节点": "L|JP|1",
+        }), {"D|SG|2": "联通电信"})
+
     def test_native_receipt_waits_for_current_completed_unlock_after_refresh(self):
         now = datetime(2026, 1, 1, 13, tzinfo=UTC)
         start = now - timedelta(minutes=10)
@@ -203,7 +229,7 @@ class ProfileTest(unittest.TestCase):
                          [node["name"] for node in [*nodes[:5], nodes[-1]]] + [publisher.DEFAULT])
         self.assertIn(nodes[-1]["name"], group(config, publisher.MANUAL)["proxies"])
 
-    def test_stable_label_survives_country_change_and_updates_all_refs(self):
+    def test_observed_region_and_source_carrier_replace_all_refs_without_changing_path(self):
         now = 6 * HOUR
         nodes = [NODE, OTHER | {"dialer-proxy": NODE["name"]}]
         identities = {name: path[1] for name, path in explicit_paths(nodes).items()}
@@ -214,17 +240,20 @@ class ProfileTest(unittest.TestCase):
         state = {"records": [asdict(item) for item in records], "outage": False, "round": now,
                  "speed": {}, "latencies": {identities[NODE["name"]]: 0.1}}
         raw, wire = publisher.guarded_pair(rule_bundle(), nodes, state, "home.test",
-                                            "https://geo.home.test", now)["openclash"]
+                                            "https://geo.home.test", now,
+                                            operators={NODE["name"]: "移动联通"})["openclash"]
         config = publisher.guarded_at(raw, wire, now)
         parent, child = config["proxies"]
-        self.assertEqual(parent["name"], "D|1")
-        self.assertEqual(child["name"], "L|1")
+        self.assertEqual(parent["name"], "D|SG|移动联通|1")
+        self.assertEqual(child["name"], "L|ZZ|1")
         self.assertEqual(child["dialer-proxy"], parent["name"])
         self.assertEqual(set(identities.values()), {path[1] for path in explicit_paths(config["proxies"]).values()})
         self.assertEqual(group(config, publisher.PREFERRED)["proxies"], [parent["name"]])
         self.assertEqual(group(config, publisher.BASE)["proxies"], [child["name"]])
         self.assertEqual(group(config, "🤖 ChatGPT")["proxies"], ["REJECT"])
         self.assertEqual(group(config, "🤖 Claude 自动")["proxies"], [parent["name"]])
+        self.assertEqual(yaml.safe_load(js_render(raw, now, publisher.guarded_script(
+            {raw["x-home-snapshot"]: wire}))), config)
 
     def test_guarded_native_template_does_not_export_unrendered_or_expired_nodes(self):
         direct = publisher.DIRECT_GROUP
