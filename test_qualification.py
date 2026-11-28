@@ -33,6 +33,14 @@ class QualificationTest(unittest.TestCase):
         self.assertEqual(ai["openai"], {})
         self.assertEqual(qualified_deadlines(nodes, events, 25 * HOUR, census_outage=True)[0], {})
 
+    def test_current_unknown_cannot_grant_new_special_eligibility(self):
+        events = [found("health", 1), found("health", 7, "unknown"), found("claude", 7)]
+        ordinary, fresh, ai = qualified_deadlines({"node": "effective-path"}, events, 7 * HOUR,
+                                                  current_round=7 * HOUR)
+        self.assertIn("node", ordinary)
+        self.assertFalse(fresh)
+        self.assertFalse(ai["claude"])
+
     def test_business_geography_freshness_and_failure_are_independent(self):
         nodes = {"node": "effective-path"}
         events = [

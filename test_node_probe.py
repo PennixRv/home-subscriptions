@@ -135,15 +135,15 @@ class ProbeTest(unittest.TestCase):
                                       window_seconds=1, minimum_bytes=DOWNLOAD_BLOCK, block_sha256=[digest] * 3)
         self.assertEqual(result, Throughput(DOWNLOAD_BLOCK, 1, True, "window_completed"))
 
-    def test_round_with_failed_control_ignores_partial_observations(self):
+    def test_round_with_failed_control_retains_success_but_not_false_node_failure(self):
         expected = lambda name, path, identity, settings, started: (
             [Observation(identity, "health", started, started, "success")], 0.1,
         )
-        with (patch("node_probe.control_healthy", side_effect=[True, False]),
+        with (patch("node_probe.controlled_targets", side_effect=[["a", "b"], ["a"]]),
               patch("node_probe.collect_node", side_effect=expected)):
-            result = collect_round([NODE], {"concurrency": 1}, {})
+            result = collect_round([NODE], {"concurrency": 1, "health": ["a", "b"]}, {})
         self.assertTrue(result["outage"])
-        self.assertFalse(result["records"])
+        self.assertEqual(result["records"][0]["result"], "success")
 
     def test_download_attempts_with_invalid_results_still_rotate(self):
         paths = {"A": ([NODE], "a"), "B": ([NODE], "b")}
@@ -175,6 +175,28 @@ class ProbeTest(unittest.TestCase):
                          ["https://main.test", "https://main.test", "https://backup.test"])
         self.assertEqual([state[key]["target"] for key in ("a", "b")], [1, 0])
         self.assertEqual(state["a"]["attempts"], ["transport_failure", ""])
+
+    def test_capped_speed_retests_same_window_without_spending_backup_reserve(self):
+        size = 2 * DOWNLOAD_BLOCK
+        narrow = ["a" * 64] * 2
+        wide = ["a" * 64] * 4
+        paths = {"A": ([NODE], "a"), "B": ([NODE], "b")}
+        settings = {"url": "https://main.test", "count": 2, "size": size, "budget": size * 5,
+                    "timeout": 5, "window_seconds": 2, "minimum_bytes": DOWNLOAD_BLOCK,
+                    "block_sha256": narrow, "retest_block_sha256": wide,
+                    "backups": [{"url": "https://backup.test", "block_sha256": narrow}]}
+        good = Throughput(DOWNLOAD_BLOCK, 2, True)
+        cap = Throughput(size, 1, False, "byte_cap_reached")
+        bigger_cap = Throughput(2 * size, 1.8, False, "byte_cap_reached")
+        state = {}
+        with (patch("node_probe.core_tunnel", return_value=nullcontext(100)),
+              patch("node_probe.measure_download", side_effect=[cap, good, bigger_cap, good]) as measure):
+            sample_speed(paths, {"a", "b"}, settings, state)
+        self.assertEqual([c.args[3] for c in measure.call_args_list], [size, size, 2 * size, size])
+        self.assertEqual([c.kwargs["window_seconds"] for c in measure.call_args_list], [2] * 4)
+        self.assertEqual(state["a"]["lower_rate"], size)
+        self.assertFalse(state["a"]["valid"])
+        self.assertEqual(state["b"]["target"], 1)
 
     def test_one_speed_spike_does_not_raise_existing_band(self):
         paths = {"A": ([NODE], "a")}

@@ -18,7 +18,7 @@ class Observation:
     exit_ip: str | None = None
 
 
-def qualified_deadlines(identities, observations, now, *, census_outage=False):
+def qualified_deadlines(identities, observations, now, *, census_outage=False, current_round=None):
     """Return ordinary, fresh and individual AI expiry sets for one input snapshot.
 
     Health and native unlock are independent: a recovered node may use an
@@ -50,7 +50,7 @@ def qualified_deadlines(identities, observations, now, *, census_outage=False):
         extended = health.observed_at + 24 * HOUR if census_outage else normal
         if now < extended:
             ordinary[name] = extended
-        if now >= normal:
+        if now >= normal or (current_round is not None and health.round_started != current_round):
             continue
         fresh[name] = normal
         exit_evidence = latest.get((identity, "exit"))

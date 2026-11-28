@@ -27,12 +27,12 @@ def due_slot(now, guarded=False):
     return (local - timedelta(hours=1)).replace(minute=35)
 
 
-def publish_cycle(args, key, guarded):
+def publish_cycle(args, key, guarded, *, slot=None):
     released = (publisher.HOME / "guarded-release.json").is_file()
     if guarded != released:
         raise RuntimeError("Schedule mode does not match the verified native publication mode")
     if guarded:
-        candidate = publisher.preview(args)
+        candidate = publisher.preview(args, native_after=slot.replace(minute=0)) if slot else publisher.preview(args)
         publisher.run_guarded(args, key)
         return not candidate["outage"]
     else:
@@ -61,6 +61,9 @@ def attempt(slot, home, publish, *, guarded=False, now=None):
         write_state(marker, record)
         try:
             result = publish()
+        except publisher.NativeUnlockPending:
+            write_state(marker, {**record, "status": "waiting_native",
+                                 "retry_after": (now + timedelta(minutes=5)).isoformat()})
         except Exception as error:  # noqa: BLE001 - record failed slot and redact external errors
             write_state(marker, {**record, "status": "failed"})
             message = str(error) if type(error) is RuntimeError else type(error).__name__
@@ -86,15 +89,16 @@ def main():
     guarded = mode == "guarded"
     args = publisher.load_configuration(Path("/run/publisher/config.json"))
 
-    def publish():
+    def publish(slot):
         key = Path("/run/publisher/maintenance.key").read_text().strip()
         if not key:
             raise RuntimeError("Maintenance key is empty")
-        return publish_cycle(args, key, guarded)
+        return publish_cycle(args, key, guarded, slot=slot)
 
     while not stop.is_set():
         now = datetime.now(ZONE)
-        attempt(due_slot(now, guarded=guarded).isoformat(), publisher.HOME, publish, guarded=guarded, now=now)
+        slot = due_slot(now, guarded=guarded)
+        attempt(slot.isoformat(), publisher.HOME, lambda slot=slot: publish(slot), guarded=guarded, now=now)
         stop.wait(10)
 
 

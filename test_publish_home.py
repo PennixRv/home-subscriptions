@@ -59,6 +59,57 @@ process.stdout.write(s.subMod(input, "clash"));""",
 
 
 class ProfileTest(unittest.TestCase):
+    def test_native_receipt_waits_for_current_completed_unlock_after_refresh(self):
+        now = datetime(2026, 1, 1, 13, tzinfo=UTC)
+        start = now - timedelta(minutes=10)
+        end = now - timedelta(minutes=1)
+        with (TemporaryDirectory() as temporary, patch.object(publisher, "DB", Path(temporary) / "test.db"),
+              closing(sqlite3.connect(publisher.DB)) as db):
+            db.executescript("""
+                CREATE TABLE tasks(id, name, type, trigger, status, started_at, completed_at, created_at, result);
+                CREATE TABLE airports(name, last_run_time);
+            """)
+            result = json.dumps({"unlockEnabled": True, "unlockProviders": list(publisher.AI_SERVICE.values())})
+            db.execute("INSERT INTO tasks VALUES(?,?,?,?,?,?,?,?,?)",
+                       ("r1", "job", "speed_test", "scheduled", "completed", start.isoformat(),
+                        end.isoformat(), start.isoformat(), result))
+            db.executemany("INSERT INTO airports VALUES(?,?)",
+                           [(n, (start - timedelta(minutes=1)).isoformat()) for n in publisher.SOURCES])
+            db.commit()
+            self.assertEqual(publisher.native_unlock_batch("job", now, start), ("r1", start, end))
+            with self.assertRaises(publisher.NativeUnlockPending):
+                publisher.native_unlock_batch("job", now, end)
+            db.execute("UPDATE airports SET last_run_time=?", (end.isoformat(),))
+            db.commit()
+            with self.assertRaises(publisher.NativeUnlockPending):
+                publisher.native_unlock_batch("job", now)
+
+    def test_native_batch_cannot_qualify_an_old_result_or_a_different_exit(self):
+        now = datetime(2026, 1, 1, 13, tzinfo=UTC)
+        stamp = now - timedelta(minutes=5)
+        receipt = ("r1", now - timedelta(minutes=10), now - timedelta(minutes=1))
+        identity = explicit_paths([NODE])[NODE["name"]][1]
+        row = {"unlock_check_at": stamp.isoformat(), "landing_ip": "8.8.8.8",
+               "unlock_summary": json.dumps({"providers": [{"provider": "openai", "status": "available"}]})}
+
+        def read(nodes, exit_ip):
+            return publisher.native_ai_observations(nodes, {"node": NODE["name"]}, {"node": row}, now,
+                                                     batch=receipt, exits={identity: exit_ip})
+
+        self.assertEqual(len(read([NODE], "8.8.8.8")), 1)
+        self.assertFalse(read([NODE], "1.1.1.1"))
+        parent = OTHER | {"name": "other"}
+        self.assertFalse(read([parent, NODE | {"dialer-proxy": "other"}], "8.8.8.8"))
+        row["unlock_check_at"] = (now - timedelta(hours=1)).isoformat()
+        self.assertFalse(read([NODE], "8.8.8.8"))
+
+    def test_ai_shortlist_retains_incumbent_and_prefers_distinct_exits_and_sources(self):
+        names = ["D|1", "D|2", "D|3", "L|1", "L|2"]
+        evidence = {n: {"exit_ip": ip} for n, ip in zip(names, ("a", "a", "b", "c", "c"))}
+        output = publisher.ai_shortlist(names, {n: n for n in names}, evidence,
+                                        {"D|1": 0.01, "L|2": 0.15}, {n: {} for n in names}, "D|2")
+        self.assertEqual(output, ["D|2", "L|2", "D|3"])
+
     def test_both_profiles_use_native_unlock_with_independent_country_and_health(self):
         now = datetime(2026, 11, 27, 8, tzinfo=UTC)
         stamp = int(now.timestamp() * 1000)
@@ -120,7 +171,7 @@ class ProfileTest(unittest.TestCase):
             self.assertEqual(group(good, "🤖 ChatGPT")["proxies"], ["🤖 ChatGPT 自动", NODE["name"]])
             self.assertEqual(group(good, "🤖 ChatGPT 自动")["proxies"], [NODE["name"]])
             self.assertEqual(group(good, "🤖 Gemini")["proxies"], ["REJECT"])
-            self.assertEqual(group(good, publisher.TELEGRAM_GROUP)["proxies"], [NODE["name"], publisher.DEFAULT])
+            self.assertEqual(group(good, publisher.TELEGRAM_GROUP)["proxies"], [publisher.DEFAULT])
             self.assertEqual(group(good, publisher.DOWNLOAD_GROUP)["proxies"], [NODE["name"], publisher.DEFAULT])
             self.assertIn(download_rule, good["rules"])
             expired = yaml.safe_load(js_render(raw, now + 12 * HOUR, script))
@@ -128,26 +179,31 @@ class ProfileTest(unittest.TestCase):
             self.assertEqual(group(expired, publisher.DEFAULT)["proxies"], ["REJECT"])
             self.assertEqual(group(expired, "🤖 ChatGPT")["proxies"], ["REJECT"])
 
-    def test_download_selection_keeps_tied_fast_candidates_but_not_slow_ones(self):
+    def test_download_selection_reserves_backup_and_telegram_prefers_latency(self):
         now = 6 * HOUR
         nodes = [NODE | {"name": f"D|US|{i}", "port": 410 + i} for i in range(1, 9)]
         paths = explicit_paths(nodes)
-        state = {"outage": False, "records": [], "speed": {}}
+        state = {"outage": False, "records": [], "speed": {}, "latencies": {}}
         for index, node in enumerate(nodes):
             identity = paths[node["name"]][1]
             state["records"].append(asdict(Observation(identity, "health", now, now, "success")))
-            state["speed"][identity] = {"observed_at": now, "payload_bytes": 4_000 if index < 6 else 100,
+            state["latencies"][identity] = (8 - index) / 10
+            state["speed"][identity] = {"observed_at": now, "payload_bytes": 4_000_000 if index < 6 else 100,
                                         "duration": 1.0, "valid": True}
         state["speed"][paths[nodes[-1]["name"]][1]].update(payload_bytes=100_000, target=1)
         state["speed"][paths[nodes[-2]["name"]][1]].update(payload_bytes=100_000, band=7)
-        raw, wire = publisher.guarded_pair(rule_bundle(), nodes, state, "home.test",
+        bundle = rule_bundle()
+        bundle["rules"].insert(-1, f"DOMAIN,downloads.test,{publisher.DOWNLOAD_GROUP}")
+        raw, wire = publisher.guarded_pair(bundle, nodes, state, "home.test",
                                             "https://geo.home.test", now)["openclash"]
         config = publisher.guarded_at(raw, wire, now)
         self.assertEqual(group(config, publisher.TELEGRAM_GROUP)["proxies"],
-                         [node["name"] for node in nodes[:6]] + [publisher.DEFAULT])
+                         [node["name"] for node in nodes[1:6][::-1]] + [publisher.DEFAULT])
+        self.assertEqual(group(config, publisher.DOWNLOAD_GROUP)["proxies"],
+                         [node["name"] for node in [*nodes[:5], nodes[-1]]] + [publisher.DEFAULT])
         self.assertIn(nodes[-1]["name"], group(config, publisher.MANUAL)["proxies"])
 
-    def test_verified_exit_relabels_all_refs_without_changing_path_identity(self):
+    def test_stable_label_survives_country_change_and_updates_all_refs(self):
         now = 6 * HOUR
         nodes = [NODE, OTHER | {"dialer-proxy": NODE["name"]}]
         identities = {name: path[1] for name, path in explicit_paths(nodes).items()}
@@ -161,8 +217,8 @@ class ProfileTest(unittest.TestCase):
                                             "https://geo.home.test", now)["openclash"]
         config = publisher.guarded_at(raw, wire, now)
         parent, child = config["proxies"]
-        self.assertEqual(parent["name"], NODE["name"].replace("|US|", "|SG|"))
-        self.assertEqual(child["name"], OTHER["name"].replace("|US|", "|ZZ|"))
+        self.assertEqual(parent["name"], "D|1")
+        self.assertEqual(child["name"], "L|1")
         self.assertEqual(child["dialer-proxy"], parent["name"])
         self.assertEqual(set(identities.values()), {path[1] for path in explicit_paths(config["proxies"]).values()})
         self.assertEqual(group(config, publisher.PREFERRED)["proxies"], [parent["name"]])
@@ -307,7 +363,7 @@ process.stdout.write(s.subMod(input, "clash"));
             database = Path(temporary) / "fixture.db"
             with closing(sqlite3.connect(database)) as connection, connection:
                 connection.executescript("""
-                    CREATE TABLE nodes (id, link, link_name, link_country, delay_status, latency_check_at,
+                    CREATE TABLE nodes (id, link, link_name, link_country, delay_status, latency_check_at, landing_ip,
                         speed, speed_status, speed_check_at, unlock_summary, unlock_check_at,
                         content_hash, source_id);
                     CREATE TABLE airports (id, name);

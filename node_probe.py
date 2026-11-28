@@ -285,16 +285,19 @@ def collect_node(name, path, identity, settings, started):
         return observations, latency
 
 
-def control_healthy(settings):
-    try:
-        return all(small_probe(url, None, settings["timeout"])[0] == 204
-                   for url in settings["health"])
-    except (OSError, http.client.HTTPException):
-        return False
+def controlled_targets(settings):
+    active = []
+    for url in settings["health"]:
+        try:
+            if small_probe(url, None, settings["timeout"])[0] == 204:
+                active.append(url)
+        except (OSError, http.client.HTTPException):
+            pass
+    return active
 
 
 def collect_round(proxies, settings, prior):
-    """Produce one atomic evidence record. Failed controls invalidate the round."""
+    """Keep positive observations; declare negatives only with full controls."""
     paths = explicit_paths(proxies)
     started = epoch_ms()
     ended = started
@@ -303,13 +306,21 @@ def collect_round(proxies, settings, prior):
                           if item["metric"] == "health" and started - 24 * HOUR <= item["observed_at"] <= started],
               "speed": {key: value for key, value in prior.get("speed", {}).items()
                         if started - 48 * HOUR <= value["observed_at"] <= started}}
+    speed = settings.get("speed")
+    if speed and speed.get("window_seconds"):
+        for sample in record["speed"].values():
+            if sample.get("reason") == "byte_cap_reached" and not sample.get("lower_rate"):
+                sample["lower_rate"] = sample["payload_bytes"] / speed["window_seconds"]
     first = []
     latencies = {}
-    if control_healthy(settings):
+    before = controlled_targets(settings)
+    if before:
+        active_settings = {**settings, "health": before}
+
         def one(item):
             name, (path, identity) = item
             try:
-                return name, collect_node(name, path, identity, settings, started)
+                return name, collect_node(name, path, identity, active_settings, started)
             except (RuntimeError, OSError, http.client.HTTPException):
                 return name, ([Observation(identity, "health", started, epoch_ms(), "unknown")], None)
 
@@ -319,17 +330,22 @@ def collect_round(proxies, settings, prior):
                 if latency is not None:
                     latencies[name] = latency
         ended = epoch_ms()
-    if not first or not control_healthy(settings):
+    if not first:
         return record
+    after = controlled_targets(settings)
+    complete = before == after == settings["health"]
+    if not complete:
+        first = [Observation(item.identity, item.metric, item.round_started, item.observed_at, "unknown")
+                 if item.result == "failed" else item for item in first]
     reachable = {item.identity for item in first if item.metric == "health" and item.result == "success"}
     if not reachable and all(item.result != "failed" for item in first):
         return record
-    record["outage"] = False
+    record["outage"] = not complete
     record["records"].extend(asdict(item) for item in first)
-    speed = settings.get("speed")
     if speed and reachable:
         sample_speed(paths, reachable, speed, record["speed"])
-    record["latencies"] = {paths[name][1]: value for name, value in latencies.items()}
+    record["latencies"] = {paths[name][1]: value for name, value in latencies.items()
+                           if before[0] == settings["health"][0]}
     record["census_completed"] = ended
     return record
 
@@ -343,33 +359,56 @@ def sample_speed(paths, reachable, settings, previous):
         previous.get(identity, {}).get("valid_at", 0), identity,
     ))
     budget = settings["budget"] // settings["size"]
-    selected = order[:min(settings["count"], budget)]
     sources = [settings, *settings.get("backups", ())]
+    selected = order[:min(settings["count"], budget)]
+    reserve = max(1, budget // 5) if budget > 1 and len(sources) > 1 else 0
+    primary = selected[:max(0, budget - reserve)]
     attempts = {}
 
-    def measure(identity, source):
+    def measure(identity, source, *, size=None, block_sha256=None):
         name, path = by_identity[identity]
         try:
             with core_tunnel({"proxies": path, "rules": [f"MATCH,{name}"], "ipv6": False}) as port:
-                return measure_download(source["url"], port, settings["timeout"], settings["size"],
+                return measure_download(source["url"], port, settings["timeout"], size or settings["size"],
                                         source.get("sha256"), settings.get("minimum_seconds"),
                                         window_seconds=settings.get("window_seconds"),
                                         minimum_bytes=settings.get("minimum_bytes"),
-                                        block_sha256=source.get("block_sha256"),
+                                        block_sha256=block_sha256 or source.get("block_sha256"),
                                         file_size=source.get("file_size"))
         except (RuntimeError, OSError, http.client.HTTPException):
             return Throughput(0, 0.0, False, "transport_failure")
 
+    retested = set()
     for target, source in enumerate(sources):
-        for identity in selected:
+        if target == 0:
+            queue = primary
+        else:
+            queue = [identity for identity in selected if not attempts.get(identity) or
+                     (not attempts[identity][-1][1].valid and attempts[identity][-1][1].reason not in
+                      {"measurement_window_too_short", "byte_cap_reached"})]
+            # Keep a backup sample on a healthy route even when the main source succeeds everywhere.
+            if not queue and target == 1 and primary:
+                queue = [primary[-1]]
+        for identity in queue:
             if budget == 0:
                 break
             history = attempts.setdefault(identity, [])
-            if history and (history[-1][1].valid or history[-1][1].reason in
-                            {"measurement_window_too_short", "byte_cap_reached"}):
-                continue
             budget -= 1
-            history.append((target, measure(identity, source), epoch_ms()))
+            result = measure(identity, source)
+            if not history or not history[-1][1].valid or result.valid:
+                history.append((target, result, epoch_ms()))
+        larger = settings.get("retest_block_sha256")
+        if target == 0 and larger:
+            size = len(larger) * DOWNLOAD_BLOCK
+            cost = (size + settings["size"] - 1) // settings["size"]
+            capped = [identity for identity in primary if attempts[identity][-1][1].reason == "byte_cap_reached"]
+            if capped and budget >= cost + bool(reserve):
+                identity = min(capped, key=lambda item: (previous.get(item, {}).get("cap_retested_at", 0), item))
+                budget -= cost
+                expanded = measure(identity, source, size=size, block_sha256=larger)
+                retested.add(identity)
+                if expanded.valid or expanded.reason == "byte_cap_reached":
+                    attempts[identity].append((target, expanded, epoch_ms()))
 
     for identity, history in attempts.items():
         target, result, observed = history[-1]
@@ -381,9 +420,12 @@ def sample_speed(paths, reachable, settings, previous):
         rate = result.payload_bytes / result.duration if result.valid else None
         # A dip lowers the selection band immediately; a rise needs two comparable samples.
         band = speed_band(min(rate, prior_rate or rate), previous_band) if rate else previous_band
+        lower = (result.payload_bytes / settings["window_seconds"]
+                 if result.reason == "byte_cap_reached" else None)
         previous[identity] = {**asdict(result), "observed_at": observed, "target": target,
                               "valid_at": observed if result.valid else before.get("valid_at", 0) if comparable else 0,
-                              "valid_rate": rate or prior_rate, "band": band,
+                              "valid_rate": rate or prior_rate, "band": band, "lower_rate": lower,
+                              "cap_retested_at": observed if identity in retested else before.get("cap_retested_at", 0),
                               "attempts": [sample.reason for _, sample, _ in history]}
 
 
@@ -436,4 +478,14 @@ def validate_settings(settings):
                               speed.get("window_seconds"), source.get("block_sha256"), speed.get("minimum_bytes"))
             if "file_size" in source and (type(source["file_size"]) is not int or source["file_size"] < speed["size"]):
                 raise ValueError("Invalid download object size")
+        larger = speed.get("retest_block_sha256")
+        if larger is not None:
+            if not isinstance(larger, list):
+                raise ValueError("Invalid download retest digest list")
+            size = len(larger) * DOWNLOAD_BLOCK
+            if (not speed.get("window_seconds") or not speed["size"] < size <= speed.get("file_size", 0)
+                    or larger[:len(speed["block_sha256"])] != speed["block_sha256"]):
+                raise ValueError("Retest must extend the verified primary object")
+            validate_download(size, None, speed["timeout"], None, speed["window_seconds"], larger,
+                              speed["minimum_bytes"])
     return settings

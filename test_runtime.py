@@ -78,6 +78,20 @@ class RuntimeTest(unittest.TestCase):
             run(61, True)
             self.assertEqual(visits, [0, 31])
 
+    def test_waiting_for_native_census_retries_earlier_than_a_real_publication_failure(self):
+        start = datetime(2026, 1, 2, 0, 5, tzinfo=schedule.ZONE)
+        with TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            def waiting():
+                raise publisher.NativeUnlockPending("still running")
+            schedule.attempt(start.isoformat(), home, waiting, guarded=True, now=start)
+            self.assertEqual(json.loads((home / ".guarded-scheduled-slot.json").read_bytes())["status"],
+                             "waiting_native")
+            schedule.attempt(start.isoformat(), home, lambda: True, guarded=True,
+                             now=start + timedelta(minutes=5))
+            self.assertEqual(json.loads((home / ".guarded-scheduled-slot.json").read_bytes())["status"],
+                             "verified")
+
     def test_changed_bytes_and_new_worker_cannot_reuse_result(self):
         for change in ("configuration", "geo", "worker"):
             with self.subTest(change=change), TemporaryDirectory() as temporary:

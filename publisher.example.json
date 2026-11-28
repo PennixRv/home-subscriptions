@@ -8,6 +8,7 @@
   "inventory_cidr": "192.0.2.10/32",
   "dns_overrides": {"openclash": {}, "flclash": {}, "flclash-phone": {}},
   "pc_tun_mtu": 1500,
+  "native_unlock_job": "Scheduled node census",
   "probes": {
     "health": ["https://health1.example.org/generate_204", "https://health2.example.net/generate_204"],
     "exit": {

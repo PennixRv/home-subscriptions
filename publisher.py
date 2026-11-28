@@ -80,7 +80,7 @@ def load_configuration(path):
     config = json.loads(path.read_bytes())
     fields = {"api", "verify_origin", "geo_origin", "domain", "prefix", "sources",
               "inventory_cidr", "dns_overrides"}
-    if not isinstance(config, dict) or set(config) - {"probes", "pc_tun_mtu"} != fields:
+    if not isinstance(config, dict) or set(config) - {"probes", "pc_tun_mtu", "native_unlock_job"} != fields:
         raise ValueError("Invalid publisher configuration keys")
 
     for key in ("api", "verify_origin", "geo_origin"):
@@ -110,7 +110,10 @@ def load_configuration(path):
     PC_TUN_MTU = config.get("pc_tun_mtu")
     derive_profiles({"dns": {"fake-ip-filter": ["+.lan", "+.local", f'+.{config["domain"]}']}},
                     ROOT_DNS, PC_TUN_MTU)
-    return argparse.Namespace(domain=config["domain"], geo_origin=config["geo_origin"],
+    job = config.get("native_unlock_job")
+    if job is not None and (not isinstance(job, str) or not job.strip() or len(job) > 128):
+        raise ValueError("Invalid native unlock job name")
+    return argparse.Namespace(domain=config["domain"], geo_origin=config["geo_origin"], native_unlock_job=job,
                               verify_origin=config["verify_origin"],
                               probes=validate_settings(config["probes"]) if "probes" in config else None)
 
@@ -147,7 +150,7 @@ def snapshot():
         records = db.execute(
             """SELECT n.id, n.link, n.link_name, n.link_country, n.delay_status, n.latency_check_at,
                       n.speed, n.speed_status, n.speed_check_at,
-                      n.unlock_summary, n.unlock_check_at, n.content_hash, a.name AS source
+                      n.unlock_summary, n.unlock_check_at, n.landing_ip, n.content_hash, a.name AS source
                FROM nodes n JOIN airports a ON n.source_id=a.id
                JOIN subcription_airports sa ON sa.airport_id=a.id
                JOIN subcriptions s ON s.id=sa.subcription_id
@@ -304,15 +307,20 @@ def ensure_script(key):
     return script_id
 
 
-def age_window(stamp, now):
+def native_time(stamp):
     if not stamp:
         return None
     try:
         time = datetime.fromisoformat(stamp)
     except ValueError:
         return None
-    if time.tzinfo is None:
-        time = time.replace(tzinfo=timezone(timedelta(hours=8)))
+    return time if time.tzinfo else time.replace(tzinfo=timezone(timedelta(hours=8)))
+
+
+def age_window(stamp, now):
+    time = native_time(stamp)
+    if time is None:
+        return None
     seconds = (now - time).total_seconds()
     if 0 <= seconds <= 43200:
         return int((time + timedelta(hours=12)).timestamp() * 1000)
@@ -377,14 +385,59 @@ def managed_proxies(proxies, members, originals, registry, now=None):
     return retained, preferred, [(name, until) for _, name, until in sorted(telegram)], rename
 
 
-def native_ai_observations(proxies, aliases, members, now):
+class NativeUnlockPending(RuntimeError):
+    pass
+
+
+def native_unlock_batch(job, now, after=None):
+    """Read the upstream's completed scheduled task, not a wall-clock guess."""
+    if not job:
+        raise RuntimeError("Guarded publication requires native_unlock_job")
+    with closing(sqlite3.connect(DB.as_uri() + "?mode=ro", uri=True, timeout=10)) as db:
+        db.execute("BEGIN")
+        row = db.execute(
+            """SELECT id,status,started_at,completed_at,result FROM tasks
+               WHERE type='speed_test' AND trigger='scheduled' AND name=?
+               ORDER BY created_at DESC,id DESC LIMIT 1""", (job,),
+        ).fetchone()
+        refreshes = db.execute("SELECT last_run_time FROM airports WHERE name IN (?,?)", SOURCES).fetchall()
+    if row is None or row[1] != "completed":
+        raise NativeUnlockPending("Waiting for completed native unlock census")
+    task, _, start, end, result = row
+    start, end = native_time(start), native_time(end)
+    try:
+        summary = json.loads(result or "{}")
+    except json.JSONDecodeError:
+        summary = {}
+    if (not start or not end or not now - timedelta(hours=7) <= start <= end <= now
+            or (after is not None and start < after)
+            or not isinstance(summary, dict) or summary.get("unlockEnabled") is not True
+            or not isinstance(summary.get("unlockProviders"), list)
+            or not set(AI_SERVICE.values()) <= set(summary["unlockProviders"])
+            or len(refreshes) != len(SOURCES)
+            or any((stamp := native_time(row[0])) is None or stamp > start for row in refreshes)):
+        raise NativeUnlockPending("Waiting for a current full unlock census after both source refreshes")
+    return task, start.replace(microsecond=0), end
+
+
+def native_ai_observations(proxies, aliases, members, now, *, batch=None, exits=None):
     paths = explicit_paths(proxies)
+    exits = exits or {}
     latest = {}
     for source, name in aliases.items():
         row = members[source]
         expiry = age_window(row["unlock_check_at"], now)
         if name not in paths or expiry is None:
             continue
+        path, identity = paths[name]
+        if batch is not None:
+            stamp_time = native_time(row["unlock_check_at"])
+            if not batch[1] <= stamp_time <= batch[2] or len(path) != 1:
+                # The native job tests a node link, not a publisher-defined multi-hop path.
+                continue
+            observed = exits.get(identity)
+            if observed and row["landing_ip"] and observed != row["landing_ip"]:
+                continue
         stamp = expiry - 12 * HOUR
         try:
             payload = json.loads(row["unlock_summary"] or "{}")
@@ -397,7 +450,6 @@ def native_ai_observations(proxies, aliases, members, now):
             provider = result.get("provider")
             if provider not in AI_SERVICE.values():
                 continue
-            identity = paths[name][1]
             region = result.get("region")
             region = region.strip().upper() if isinstance(region, str) else None
             status = "success" if result.get("status") == "available" else "failed"
@@ -539,9 +591,11 @@ def guarded_template(profile, node_until, group_until):
             auto = groups_by_name[auto_name]
             leaves = members[1:]
             if (root["type"] != "select" or members[:1] != [auto_name] or not leaves
-                    or auto["type"] != "fallback" or auto["proxies"] != leaves
-                    or set(leaves) != set(expiry) or group_until.get(auto_name) != expiry):
-                raise ValueError("Strict groups require the same eligible nodes on both paths")
+                    or auto["type"] != "fallback" or not auto["proxies"]
+                    or len(set(auto["proxies"])) != len(auto["proxies"])
+                    or not set(auto["proxies"]) <= set(leaves) or set(leaves) != set(expiry)
+                    or group_until.get(auto_name) != {node: expiry[node] for node in auto["proxies"]}):
+                raise ValueError("Strict automatic candidates must be a subset of manual eligibility")
         elif members != ["REJECT"] and (not members or set(members) != set(expiry)):
             raise ValueError("Strict groups require individual eligible node members")
     for group in groups_by_name.values():
@@ -587,14 +641,12 @@ def guarded_script(snapshots):
     ) + ";\n"
 
 
-def label_exits(config, ordinary, deadlines, identities, exits):
-    """Keep numbering and evidence independent of the rendered country label."""
-    labels = {}
-    for name in ordinary:
-        match = re.fullmatch(r"([DL])\|[A-Z]{2}\|([0-9]+)", name)
-        if match:
-            country = exits.get(identities[name], {}).get("exit_country")
-            labels[name] = f"{match[1]}|{country or 'ZZ'}|{match[2]}"
+def stable_node_name(name):
+    return re.sub(r"^([DL])\|[A-Z]{2}\|([0-9]+)$", r"\1|\2", name)
+
+
+def stable_labels(config, ordinary, deadlines):
+    labels = {name: stable_node_name(name) for name in ordinary}
     if len({labels.get(name, name) for name in ordinary}) != len(ordinary):
         raise ValueError("Exit labels collide with an existing stable number")
     for node in config["proxies"]:
@@ -608,12 +660,43 @@ def label_exits(config, ordinary, deadlines, identities, exits):
              for group, members in deadlines.items()})
 
 
-def guarded_pair(bundle, proxies, observations, domain, geo_origin, now):
+def ai_shortlist(members, identities, exits, latencies, history, incumbent):
+    """Prefer an incumbent that still has evidence, then distinct healthy exits."""
+    left = set(members)
+    ordered, ips, sources = [], set(), set()
+    while left and len(ordered) < 5:
+        def rank(name):
+            identity = identities[name]
+            seen = history[identity]
+            if len(seen) > 1:
+                failures = sum(state == "failed" for state in seen.values())
+            else:
+                failures = 0
+            ip = exits.get(identity, {}).get("exit_ip")
+            delay = latencies.get(identity)
+            return (bool(ordered) or identity != incumbent or failures > 0,
+                    ip in ips, ip is None, name.partition("|")[0] in sources,
+                    failures, -sum(state == "success" for state in seen.values()),
+                    int(delay * 10) if delay is not None else float("inf"), name)
+
+        name = min(left, key=rank)
+        ip = exits.get(identities[name], {}).get("exit_ip")
+        if ip is not None and ip in ips:
+            break
+        if ip is not None:
+            ips.add(ip)
+        sources.add(name.partition("|")[0])
+        ordered.append(name)
+        left.remove(name)
+    return ordered
+
+
+def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, incumbents=None):
     paths = explicit_paths(proxies)
     identities = {name: value[1] for name, value in paths.items()}
     ordinary, fresh, businesses = qualified_deadlines(
         identities, [Observation(**item) for item in observations["records"]], now,
-        census_outage=observations["outage"],
+        census_outage=observations["outage"], current_round=observations.get("round"),
     )
     ordinary = {name: expiry for name, expiry in ordinary.items()
                 if all(hop["name"] in ordinary for hop in paths[name][0])}
@@ -623,15 +706,28 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now):
     exits = {item["identity"]: item for item in observations["records"]
              if item["metric"] == "exit" and item["result"] == "success"
              and item["round_started"] == observations.get("round")}
+    history = {identity: {} for identity in identities.values()}
+    for item in observations["records"]:
+        if (item["metric"] == "health" and item["identity"] in history
+                and item["result"] != "unknown" and now - item["observed_at"] < 24 * HOUR):
+            history[item["identity"]][item["round_started"]] = item["result"]
     preferred = []
     used_ips = set()
     source_counts = Counter()
     remainder = []
-    for name in sorted((name for name in fresh_nodes if identities[name] in latency),
-                       key=lambda name: (latency[identities[name]], name)):
+    eligible = sorted((name for name in fresh_nodes if identities[name] in latency),
+                      key=lambda name: (latency[identities[name]], name))
+    representatives = {}
+    if eligible:
+        ceiling = latency[identities[eligible[0]]] + 0.15
+        for name in eligible:
+            country = exits.get(identities[name], {}).get("exit_country")
+            if country and latency[identities[name]] <= ceiling:
+                representatives.setdefault((name.partition("|")[0], country), name)
+    for name in dict.fromkeys([*list(representatives.values())[:8], *eligible]):
         ip = exits.get(identities[name], {}).get("exit_ip")
         source = name.partition("|")[0]
-        if source_counts[source] >= 14:
+        if source_counts[source] >= 12:
             remainder.append(name)
             continue
         if ip and ip in used_ips:
@@ -652,16 +748,22 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now):
     download = []
     for name in fresh_nodes:
         speed = speeds.get(identities[name])
-        if speed and speed["valid"] and 0 <= now - speed["observed_at"] < 48 * HOUR:
+        if (speed and (speed["valid"] or speed.get("lower_rate"))
+                and speed["duration"] > 0 and 0 <= now - speed["observed_at"] < 48 * HOUR):
+            rate = speed["payload_bytes"] / speed["duration"] if speed["valid"] else speed["lower_rate"]
             band = speed.get("band")
-            if band is None:
-                band = speed_band(speed["payload_bytes"] / speed["duration"])
+            if band is None or not speed["valid"]:
+                band = speed_band(rate)
             download.append((speed.get("target", 0), band, name,
-                             min(fresh[name], speed["observed_at"] + 48 * HOUR)))
+                             min(fresh[name], speed["observed_at"] + 48 * HOUR), rate))
     download.sort(key=lambda row: (row[0], -row[1], row[2]))
-    if len(download) > 5:
-        target, band = download[4][:2]
-        download = [row for row in download if (row[0], -row[1]) <= (target, -band)]
+    primary = [row for row in download if row[0] == 0]
+    backup = [row for row in download if row[0] != 0]
+    # Samples from different targets are not directly comparable. Reserve a backup slot.
+    selected_download = primary[:5 if backup else 6] + backup[:max(1, 6 - len(primary))]
+    telegram = sorted((row for row in download if row[4] >= 2 * 1024**2 and identities[row[2]] in latency),
+                      key=lambda row: (sum(state == "failed" for state in history[identities[row[2]]].values()),
+                                       latency[identities[row[2]]], row[2]))[:5]
     config = rendered_profile(candidate(bundle, nodes, {}, (), domain, geo_origin), preferred)
     service_deadlines = {}
     health = next(group for group in config["proxy-groups"] if group["name"] == DEFAULT)
@@ -678,12 +780,14 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now):
             service_deadlines[name] = members
             if members:
                 auto_name = f"{name} 自动"
+                auto = ai_shortlist(members, identities, exits, latency, history, (incumbents or {}).get(auto_name))
                 auto_groups.append({"name": auto_name, "type": "fallback", "hidden": True,
-                                    "proxies": list(members), **test, "lazy": True})
-                service_deadlines[auto_name] = members
+                                    "proxies": auto, **test, "lazy": True})
+                service_deadlines[auto_name] = {node: members[node] for node in auto}
                 group["proxies"] = [auto_name, *members]
         elif name in {TELEGRAM_GROUP, DOWNLOAD_GROUP}:
-            service_deadlines[name] = {node: expiry for _, _, node, expiry in download}
+            candidates = telegram if name == TELEGRAM_GROUP else selected_download
+            service_deadlines[name] = {node: expiry for _, _, node, expiry, _ in candidates}
             group["type"] = "fallback"
             group.update(test, lazy=True)
             group["proxies"] = [*service_deadlines[name], DEFAULT]
@@ -699,7 +803,7 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now):
             group["proxies"] = [DEFAULT, *ordinary]
     config["proxy-groups"].extend(auto_groups)
     if "round" in observations:
-        ordinary, service_deadlines = label_exits(config, ordinary, service_deadlines, identities, exits)
+        ordinary, service_deadlines = stable_labels(config, ordinary, service_deadlines)
     profiles = derive_profiles(config, ROOT_DNS, PC_TUN_MTU)
     if PHONE in profiles:
         for group in profiles[PHONE]["proxy-groups"]:
@@ -993,33 +1097,46 @@ def rule_snapshot(staging):
     return bundle, rule_dir.name
 
 
-def preview(args):
+def preview(args, *, native_after=None):
     if (HOME / "pending-release.json").exists():
         raise RuntimeError("Settle the pending native release before guarded preview")
-    return build_preview(args)
+    return build_preview(args, native_after=native_after)
 
 
-def build_preview(args):
+def build_preview(args, *, native_after=None):
     if args.probes is None:
         raise RuntimeError("Guarded preview requires private probe configuration")
+    batch_receipt = native_unlock_batch(args.native_unlock_job, datetime.now(UTC), native_after)
     (proxies, _, _, aliases), registry, source_state = prepare_inventory(enabled_airports())
     path = HOME / "guarded-observations.json"
     previous = json.loads(path.read_bytes()) if path.exists() else {}
     # Exit results never carry into a later round; adding reflectors does not reset throughput rotation.
-    stamp = snapshot_stamp({key: value for key, value in args.probes.items() if key != "exit"})
+    comparable = {key: value for key, value in args.probes.items() if key != "exit"}
+    if "speed" in comparable:
+        comparable["speed"] = {key: value for key, value in comparable["speed"].items()
+                               if key != "retest_block_sha256"}
+    stamp = snapshot_stamp(comparable)
     if previous.get("probe_settings") != stamp:
         previous = {}
     round_record = collect_round(proxies, args.probes, previous)
     members = snapshot()
     if native_inventory(members) != source_state:
         raise RuntimeError("Source changed during guarded observation; candidate not replaced")
+    if native_unlock_batch(args.native_unlock_job, datetime.now(UTC), native_after) != batch_receipt:
+        raise NativeUnlockPending("Native unlock census changed during observation")
     round_record["probe_settings"] = stamp
+    release = HOME / "guarded-release.json"
+    incumbents = json.loads(release.read_bytes()).get("ai_incumbents", {}) if release.exists() else {}
     with TemporaryDirectory(dir=SPOOL, prefix="run-") as temporary:
         staging = Path(temporary)
         bundle, batch = rule_snapshot(staging)
-        native_ai = native_ai_observations(proxies, aliases, members, datetime.now(UTC))
+        exits = {item["identity"]: item["exit_ip"] for item in round_record["records"]
+                 if item["metric"] == "exit" and item["result"] == "success"}
+        native_ai = native_ai_observations(proxies, aliases, members, datetime.now(UTC),
+                                           batch=batch_receipt, exits=exits)
         eligibility = {**round_record, "records": [*round_record["records"], *(asdict(o) for o in native_ai)]}
-        configs = guarded_pair(bundle, proxies, eligibility, args.domain, args.geo_origin, epoch_ms())
+        configs = guarded_pair(bundle, proxies, eligibility, args.domain, args.geo_origin,
+                               epoch_ms(), incumbents=incumbents)
         snapshots = {}
         for kind, (raw, wire) in configs.items():
             snapshots[raw["x-home-snapshot"]] = wire
@@ -1029,6 +1146,7 @@ def build_preview(args):
     write_state(path, round_record)
     candidate = {
         "batch": batch, "round": round_record["round"], "outage": round_record["outage"],
+        "native_unlock_task": batch_receipt[0],
         "inventory": snapshot_stamp(sorted(source_state)), "registry": registry,
         "templates": {kind: raw for kind, (raw, _) in configs.items()},
         "snapshots": snapshots,
@@ -1188,6 +1306,10 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
     def verify_inventory():
         if snapshot_stamp(sorted(native_inventory(snapshot()))) != candidate["inventory"]:
             raise RuntimeError("Native node inventory changed after guarded preview")
+        task = candidate.get("native_unlock_task")
+        if task is not None and not recover and native_unlock_batch(
+                args.native_unlock_job, datetime.now(UTC))[0] != task:
+            raise NativeUnlockPending("Native unlock census changed after guarded preview")
 
     def preflight(staging):
         _, batch = rule_snapshot(staging)
@@ -1250,7 +1372,14 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
             raise RuntimeError("Guarded native state drifted during readback")
         write_state(HOME / "numbering.json", candidate["registry"])
         write_state(HOME / "shares.json", shares)
+        nodes, groups, _, _ = next(iter(snapshots.values()))
+        paths = explicit_paths(nodes)
+        incumbents = {group["name"]: paths[group["proxies"][0]][1] for group in groups
+                      if group["name"] in {f"{name} 自动" for name in AI}
+                      and group["proxies"][0] in paths}
         write_state(HOME / "guarded-release.json", {"round": candidate["round"], "batch": candidate["batch"],
+                                                     "native_unlock_task": candidate.get("native_unlock_task"),
+                                                     "ai_incumbents": incumbents,
                                                    "script": script_digest})
         (HOME / "guarded-bindings.json").unlink(missing_ok=True)
         journal.unlink()
