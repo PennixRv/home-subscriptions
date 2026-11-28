@@ -6,5 +6,6 @@
   "prefix": "example-",
   "sources": {"D": "source-a", "L": "source-b"},
   "inventory_cidr": "192.0.2.10/32",
-  "dns_overrides": {"openclash": {}, "flclash": {}}
+  "dns_overrides": {"openclash": {}, "flclash": {}, "flclash-phone": {}},
+  "pc_tun_mtu": 1500
 }

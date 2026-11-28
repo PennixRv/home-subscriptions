@@ -307,6 +307,33 @@ process.stdout.write(s.subMod(input, "clash"));
             with self.subTest(override=override), self.assertRaises(ValueError):
                 publisher.derive_profiles(common, {"openclash": override, "flclash": {}})
 
+    def test_three_variants_keep_desktop_tun_off_other_targets(self):
+        common = candidate()
+        dns = {"openclash": {}, "flclash": {}, "flclash-phone": {}}
+        variants = publisher.derive_profiles(common, dns, 1500)
+        self.assertEqual(variants, {
+            "openclash": common, "flclash": {**common, "tun": {"mtu": 1500}}, "flclash-phone": common,
+        })
+        for bad in (True, "1500", 1279, 9001):
+            with self.subTest(mtu=bad), self.assertRaisesRegex(ValueError, "PC TUN MTU"):
+                publisher.derive_profiles(common, dns, bad)
+        del dns["flclash-phone"]
+        with self.assertRaisesRegex(ValueError, "separate phone"):
+            publisher.derive_profiles(common, dns, 1500)
+
+    def test_phone_admission_preserves_both_native_bindings_and_rejects_aliases(self):
+        original = {kind: {"url": f"/{kind}", "subscription_id": i, "share_id": i + 10}
+                    for i, kind in enumerate(publisher.ROOTS, 1)}
+        phone = {"url": "/phone", "subscription_id": 3, "share_id": 13}
+        shares = {**original, publisher.PHONE: phone}
+        self.assertTrue(publisher.phone_admission(original, shares))
+        self.assertFalse(publisher.phone_admission(shares, shares))
+        for field in phone:
+            with self.subTest(field=field):
+                bad = {**shares, publisher.PHONE: {**phone, field: shares["flclash"][field]}}
+                self.assertFalse(publisher.phone_admission(original, bad))
+        self.assertFalse(publisher.phone_admission(original, {**shares, "flclash": phone}))
+
     def test_native_render_fresh_expired_and_recovered(self):
         name, other = NODE["name"], OTHER["name"]
         for stamp, preferred, telegram in (

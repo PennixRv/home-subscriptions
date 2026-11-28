@@ -14,7 +14,8 @@ class RuntimeTest(unittest.TestCase):
     def test_example_is_valid_and_duplicate_sources_are_rejected(self):
         with TemporaryDirectory() as temporary, patch.multiple(
             publisher, API=publisher.API, INVENTORY_CIDR=publisher.INVENTORY_CIDR,
-            PREFIX=publisher.PREFIX, ROOT_DNS=publisher.ROOT_DNS, SOURCES=publisher.SOURCES,
+            PREFIX=publisher.PREFIX, ROOT_DNS=publisher.ROOT_DNS, PC_TUN_MTU=publisher.PC_TUN_MTU,
+            SOURCES=publisher.SOURCES,
         ):
             example = Path(__file__).with_name("publisher.example.json")
             self.assertEqual(publisher.load_configuration(example).domain, "home.example.org")

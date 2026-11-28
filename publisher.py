@@ -43,7 +43,10 @@ HOME = Path("/publisher-state")
 SPOOL = Path("/validation")
 PREFIX = ""
 ROOTS = ("openclash", "flclash")
+PHONE = "flclash-phone"
+PHONE_DRAFT = {"mode": "rule", "proxies": [], "proxy-groups": [], "rules": ["MATCH,REJECT"]}
 ROOT_DNS = {kind: {} for kind in ROOTS}
+PC_TUN_MTU = None
 SOURCES = ("source-a", "source-b")
 INVENTORY_CIDR = ""
 UPDATE_HOURS = 6
@@ -72,11 +75,11 @@ LOGGER = logging.getLogger(__name__)
 
 
 def load_configuration(path):
-    global API, PREFIX, ROOT_DNS, SOURCES, INVENTORY_CIDR
+    global API, PREFIX, ROOT_DNS, PC_TUN_MTU, SOURCES, INVENTORY_CIDR
     config = json.loads(path.read_bytes())
     fields = {"api", "verify_origin", "geo_origin", "domain", "prefix", "sources",
               "inventory_cidr", "dns_overrides"}
-    if not isinstance(config, dict) or set(config) - {"probes"} != fields:
+    if not isinstance(config, dict) or set(config) - {"probes", "pc_tun_mtu"} != fields:
         raise ValueError("Invalid publisher configuration keys")
 
     for key in ("api", "verify_origin", "geo_origin"):
@@ -103,7 +106,9 @@ def load_configuration(path):
     PREFIX = config["prefix"]
     SOURCES = (names["D"], names["L"])
     ROOT_DNS = config["dns_overrides"]
-    derive_profiles({"dns": {"fake-ip-filter": ["+.lan", "+.local", f'+.{config["domain"]}']}}, ROOT_DNS)
+    PC_TUN_MTU = config.get("pc_tun_mtu")
+    derive_profiles({"dns": {"fake-ip-filter": ["+.lan", "+.local", f'+.{config["domain"]}']}},
+                    ROOT_DNS, PC_TUN_MTU)
     return argparse.Namespace(domain=config["domain"], geo_origin=config["geo_origin"],
                               verify_origin=config["verify_origin"],
                               probes=validate_settings(config["probes"]) if "probes" in config else None)
@@ -458,14 +463,20 @@ def candidate(bundle, proxies, preferred, telegram, domain, geo_origin):
     }
 
 
-def derive_profiles(common, dns_overrides):
-    if set(dns_overrides) != set(ROOTS):
-        raise ValueError("Expected OpenClash and FlClash DNS settings")
+def derive_profiles(common, dns_overrides, pc_tun_mtu=None):
+    if not isinstance(dns_overrides, dict):
+        raise TypeError("Expected OpenClash and FlClash target settings")
+    roots = (*ROOTS, PHONE) if PHONE in dns_overrides else ROOTS
+    if set(dns_overrides) != set(roots):
+        raise ValueError("Expected OpenClash and FlClash target settings")
+    if pc_tun_mtu is not None and (PHONE not in roots or type(pc_tun_mtu) is not int
+                                  or not 1280 <= pc_tun_mtu <= 9000):
+        raise ValueError("PC TUN MTU requires a separate phone target and an integer in 1280..9000")
     result = {}
-    for kind in ROOTS:
+    for kind in roots:
         profile = deepcopy(common)
         overrides = dns_overrides[kind]
-        if set(overrides) - {"fake-ip-filter"}:
+        if not isinstance(overrides, dict) or set(overrides) - {"fake-ip-filter"}:
             raise ValueError(f"Unsupported DNS override for {kind}")
         if "fake-ip-filter" in overrides:
             exemptions = overrides["fake-ip-filter"]
@@ -474,6 +485,8 @@ def derive_profiles(common, dns_overrides):
                     or not set(common["dns"]["fake-ip-filter"]) <= set(exemptions)):
                 raise ValueError(f"Invalid or incomplete fake-IP exemptions for {kind}")
             profile["dns"]["fake-ip-filter"] = list(exemptions)
+        if kind == "flclash" and pc_tun_mtu is not None:
+            profile.setdefault("tun", {})["mtu"] = pc_tun_mtu
         result[kind] = profile
     return result
 
@@ -611,7 +624,7 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now):
             service_deadlines[name] = {node: fresh[node] for node in preferred}
     return {
         kind: guarded_template(profile, ordinary, service_deadlines)
-        for kind, profile in derive_profiles(config, ROOT_DNS).items()
+        for kind, profile in derive_profiles(config, ROOT_DNS, PC_TUN_MTU).items()
     }
 
 
@@ -778,17 +791,21 @@ def restore_pending(key, journal, targets, get_shares, origin, settled_digest=No
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("action", nargs="?", choices=("publish", "recover", "pending-digest", "guarded-preview",
-                                                     "guarded-bindings", "guarded-publish", "guarded-recover"),
+                                                     "guarded-bindings", "guarded-prepare-phone", "guarded-publish",
+                                                     "guarded-recover"),
                         default="publish")
     parser.add_argument("--config", type=Path, default=Path("/run/publisher/config.json"))
     parser.add_argument("--settled-digest")
     parser.add_argument("--refresh", action="store_true")
+    parser.add_argument("--adopt-phone", action="store_true")
     options = parser.parse_args()
     os.umask(0o077)
     if options.settled_digest and options.action not in {"recover", "guarded-recover"}:
         parser.error("--settled-digest is only valid for recovery")
     if options.refresh and options.action != "guarded-recover":
         parser.error("--refresh is only valid for guarded recovery")
+    if options.adopt_phone and options.action != "guarded-publish":
+        parser.error("--adopt-phone is only valid for guarded publication")
     if options.action == "pending-digest":
         print(hashlib.sha256((HOME / "pending-release.json").read_bytes()).hexdigest())
         return
@@ -805,9 +822,12 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX)
         if options.action == "guarded-bindings":
             register_guarded_bindings(args.verify_origin, key)
+        elif options.action == "guarded-prepare-phone":
+            prepare_phone(args.verify_origin, key)
         elif options.action in {"guarded-publish", "guarded-recover"}:
             run_guarded(args, key, recover=options.action == "guarded-recover",
-                        settled_digest=options.settled_digest, refresh=options.refresh)
+                        settled_digest=options.settled_digest, refresh=options.refresh,
+                        adopt_phone=options.adopt_phone)
         else:
             run(args, key, recover_only=options.action == "recover", settled_digest=options.settled_digest)
 
@@ -951,12 +971,64 @@ def verify_guarded_baseline(pending, targets, current_script):
     return before
 
 
-def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False):
-    """Advance a guarded pair without replaying an earlier generation's eligibility."""
+def phone_admission(registered, shares):
+    return (set(registered) == set(ROOTS) and set(shares) == {*ROOTS, PHONE}
+            and all(registered[kind] == shares[kind] for kind in ROOTS)
+            and all(len({share[field] for share in shares.values()}) == len(shares)
+                    for field in ("subscription_id", "share_id", "url")))
+
+
+def prepare_phone(origin, key):
+    """Create only the additional fail-closed native binding, never edit either old root."""
+    if PHONE not in ROOT_DNS or (HOME / "pending-release.json").exists():
+        raise RuntimeError("Phone preparation requires configured targets and a settled publisher")
+    registered = json.loads((HOME / "shares.json").read_bytes())
+    release = json.loads((HOME / "guarded-release.json").read_bytes())
+    airports = enabled_airports()
+    script_id, script = managed_script(key)
+
+    def binding(kind):
+        name = PREFIX + kind
+        return read_subscription(name, name + ".yaml", airports, script_id, guarded=True)
+
+    def confirm_original():
+        if (not script_id or release["script"] != digest_text(script)
+                or managed_script(key) != (script_id, script)
+                or registered != {kind: binding(kind) for kind in ROOTS}):
+            raise RuntimeError("Phone preparation requires both unchanged guarded bindings")
+
+    confirm_original()
+    name = PREFIX + PHONE
+    filename = name + ".yaml"
+    draft = dump_profile(PHONE_DRAFT)
+    phone = binding(PHONE)
+    if not template_path(filename).is_file():
+        if phone:
+            raise RuntimeError("Phone binding has no template")
+        api(key, "template/add", form={"filename": filename, "text": draft, "category": "clash",
+                                       "enableIncludeAll": "false"})
+    if not template_matches(filename, draft):
+        raise RuntimeError("Existing phone template does not match the protected draft")
+    if not phone:
+        confirm_original()
+        api(key, "subcription/add", form={"name": name, "config": json.dumps({"clash": f"./template/{filename}"}),
+                "airports": ",".join(map(str, airports)), "scripts": str(script_id),
+                "RefreshUsageOnRequest": "true", "UpdateInterval": str(UPDATE_HOURS),
+                "ProtocolWhitelist": GUARDED_PROTOCOL})
+        phone = binding(PHONE)
+    confirm_original()
+    if (not phone or not phone_admission(registered, {**registered, PHONE: phone})
+            or yaml.safe_load(request(origin + phone["url"], update_hours=UPDATE_HOURS)) != PHONE_DRAFT):
+        raise RuntimeError("Native phone draft was not confirmed")
+    print("verified protected native phone draft")
+
+
+def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False, adopt_phone=False):
+    """Advance guarded native targets without replaying earlier eligibility."""
     journal = HOME / "pending-release.json"
     if journal.exists() != recover:
         raise RuntimeError("Guarded release must either start clean or explicitly recover its pending transaction")
-    targets = {kind: PREFIX + kind + ".yaml" for kind in ROOTS}
+    targets = {kind: PREFIX + kind + ".yaml" for kind in (*ROOTS, PHONE) if kind in ROOT_DNS}
     airports = enabled_airports()
     script_id, initial_script = managed_script(key)
     if not script_id:
@@ -1001,8 +1073,17 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False)
         if not published.is_file():
             raise RuntimeError("Previously registered shares are required")
         registered = json.loads(published.read_bytes())
-        if registered != shares and (registered != {kind: share["url"] for kind, share in shares.items()}
-                or not captured.is_file() or json.loads(captured.read_bytes()) != shares):
+        legacy = (PHONE not in shares and registered == {kind: share["url"] for kind, share in shares.items()}
+                  and captured.is_file() and json.loads(captured.read_bytes()) == shares)
+        if adopt_phone and (not release.is_file() or not phone_admission(registered, shares)):
+            raise RuntimeError("Phone adoption requires two unchanged guarded shares and a distinct native share")
+        if adopt_phone and (
+            not template_matches(targets[PHONE], dump_profile(PHONE_DRAFT))
+            or yaml.safe_load(request(args.verify_origin + shares[PHONE]["url"],
+                                      update_hours=UPDATE_HOURS)) != PHONE_DRAFT
+        ):
+            raise RuntimeError("Phone adoption requires the protected native draft")
+        if registered != shares and not legacy and not adopt_phone:
             raise RuntimeError("Guarded native identities must match the previously registered shares")
         artifact = HOME / "guarded-preview.json"
         if not artifact.is_file():
@@ -1013,7 +1094,7 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False)
                    "script_before": digest_text(initial_script)}
     candidate = pending["candidate"]
     if set(candidate["templates"]) != set(targets):
-        raise RuntimeError("Guarded preview differs from the two supported targets")
+        raise RuntimeError("Guarded preview differs from the configured targets")
     snapshots = candidate["snapshots"]
     script = guarded_script(snapshots)
     script_digest = digest_text(script)
@@ -1029,6 +1110,10 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False)
         if batch != candidate["batch"]:
             raise RuntimeError("Rule batch changed after guarded preview")
         for kind, raw in candidate["templates"].items():
+            if PHONE in targets:
+                expected_tun = {"mtu": PC_TUN_MTU} if kind == "flclash" and PC_TUN_MTU is not None else None
+                if raw.get("tun") != expected_tun:
+                    raise RuntimeError("Guarded preview differs from the configured PC TUN setting")
             wire = snapshots[raw["x-home-snapshot"]]
             profile = guarded_at(raw, wire, epoch_ms())
             # Independently reconstruct and verify the safe base and the wire in state.
@@ -1055,7 +1140,7 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False)
         verify_guarded_baseline(pending, targets, initial_script)
         pending.pop("in_flight", None)
         write_state(journal, pending)
-        # Both new fallback templates are safe without the new script; apply the shared script last.
+        # Fallback templates are safe without the new script; apply the shared script last.
         for kind, target in targets.items():
             desired = dump_profile(candidate["templates"][kind])
             if not template_matches(target, desired):
@@ -1095,6 +1180,8 @@ def digest_text(text):
 
 def run(args, key, recover_only=False, settled_digest=None):
     journal = HOME / "pending-release.json"
+    if PHONE in ROOT_DNS:
+        raise RuntimeError("Three targets require guarded publication")
     if (HOME / "guarded-release.json").exists():
         raise RuntimeError("The verified native release must use the guarded publisher")
     if journal.exists():
