@@ -44,6 +44,12 @@ def group(profile, name):
     return next(group for group in profile["proxy-groups"] if group["name"] == name)
 
 
+def guarded_pair(bundle, nodes, state, *args, **kwargs):
+    proof = {row["identity"]: row["observed_at"] for row in state["records"]
+             if row["metric"] == "health" and row["result"] == "success"}
+    return publisher.guarded_pair(bundle, nodes, {"ipv4_verified": proof, **state}, *args, **kwargs)
+
+
 def js_render(config, now, script=None):
     return subprocess.check_output(
         ["node", "-e",
@@ -113,7 +119,7 @@ class ProfileTest(unittest.TestCase):
                                  asdict(Observation(identity, "openai", now, now, "success")),
                                  asdict(Observation(identity, "gemini", now, now, "failed"))]
         with patch.object(publisher, "ROOT_DNS", {n: {} for n in (*publisher.ROOTS, publisher.PHONE)}):
-            profiles = publisher.guarded_pair(rule_bundle(), nodes, state, "home.test", "https://geo.home.test",
+            profiles = guarded_pair(rule_bundle(), nodes, state, "home.test", "https://geo.home.test",
                                               now, region_hints=hints, operators={"D|US|1": "三网"})
         self.assertEqual(set(profiles), {*publisher.ROOTS, publisher.PHONE})
         for raw, wire in profiles.values():
@@ -136,7 +142,7 @@ class ProfileTest(unittest.TestCase):
             state["speed"][identity] = {"observed_at": now, "payload_bytes": 4_000_000,
                                         "duration": 1.0, "valid": True}
             state["latencies" if i < 20 else "backup_latencies"][identity] = float(i + 1)
-        raw, wire = publisher.guarded_pair(rule_bundle(), nodes, state, "home.test",
+        raw, wire = guarded_pair(rule_bundle(), nodes, state, "home.test",
                                             "https://geo.home.test", now)["openclash"]
         config = publisher.guarded_at(raw, wire, now)
         preferred = group(config, publisher.PREFERRED)
@@ -145,6 +151,27 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual(preferred["url"], state["health_urls"][1])
         telegram = group(config, publisher.TELEGRAM_GROUP)
         self.assertEqual(telegram["proxies"][:-1], [n["name"] for n in [*nodes[:4], nodes[-1]]])
+
+    def test_all_profiles_enforce_ipv4_before_groups_and_bound_outage_grace(self):
+        now = 20 * HOUR
+        denied = OTHER | {"server": "2001:db8::1"}
+        nodes = [NODE, denied]
+        stamp = now - 2 * HOUR
+        evidence = {k: (path[1]) for k, path in explicit_paths(nodes).items()}
+        state = {"outage": True, "round": now, "records": [], "speed": {},
+                 "ipv4_verified": {evidence[NODE["name"]]: stamp}}
+        for identity in evidence.values():
+            state["records"].append(asdict(Observation(identity, "health", stamp, stamp, "success")))
+        with patch.object(publisher, "ROOT_DNS", {key: {} for key in (*publisher.ROOTS, publisher.PHONE)}):
+            configs = publisher.guarded_pair(rule_bundle(), nodes, state, "home.test", "https://geo.home.test", now)
+        self.assertEqual(set(configs), {*publisher.ROOTS, publisher.PHONE})
+        for raw, wire in configs.values():
+            config = publisher.guarded_at(raw, wire, now)
+            self.assertEqual([p["server"] for p in config["proxies"]], [NODE["server"]])
+            self.assertFalse(any(p["name"].startswith("L|") for p in config["proxies"]))
+            self.assertNotIn(denied["name"], {member for g in config["proxy-groups"] for member in g["proxies"]})
+            self.assertEqual(list(wire[2].values()), [stamp + 12 * HOUR])
+            self.assertFalse(publisher.guarded_at(raw, wire, stamp + 12 * HOUR)["proxies"])
 
     def test_native_receipt_waits_for_current_completed_unlock_after_refresh(self):
         now = datetime(2026, 1, 1, 13, tzinfo=UTC)
@@ -222,7 +249,7 @@ class ProfileTest(unittest.TestCase):
             events.append(Observation(paths[node["name"]][1], "exit", stamp, stamp,
                                       "success", "US", "8.8.8.8"))
         state = {"outage": False, "speed": {}, "records": [asdict(event) for event in events]}
-        for raw, wire in publisher.guarded_pair(rule_bundle(), nodes, state, "home.test",
+        for raw, wire in guarded_pair(rule_bundle(), nodes, state, "home.test",
                                                  "https://geo.home.test", stamp).values():
             actual = publisher.guarded_at(raw, wire, stamp)
             self.assertEqual(group(actual, "🤖 ChatGPT")["proxies"], ["REJECT"])
@@ -248,7 +275,7 @@ class ProfileTest(unittest.TestCase):
         bundle = rule_bundle()
         download_rule = f"DOMAIN,release-assets.githubusercontent.com,{publisher.DOWNLOAD_GROUP}"
         bundle["rules"].insert(-1, download_rule)
-        config = publisher.guarded_pair(bundle, [NODE, OTHER], state, "home.test",
+        config = guarded_pair(bundle, [NODE, OTHER], state, "home.test",
                                         "https://geo.home.test", now)
         for raw, wire in config.values():
             script = publisher.guarded_script({raw["x-home-snapshot"]: wire})
@@ -281,7 +308,7 @@ class ProfileTest(unittest.TestCase):
         state["speed"][paths[nodes[-2]["name"]][1]].update(payload_bytes=100_000, band=7)
         bundle = rule_bundle()
         bundle["rules"].insert(-1, f"DOMAIN,downloads.test,{publisher.DOWNLOAD_GROUP}")
-        raw, wire = publisher.guarded_pair(bundle, nodes, state, "home.test",
+        raw, wire = guarded_pair(bundle, nodes, state, "home.test",
                                             "https://geo.home.test", now)["openclash"]
         config = publisher.guarded_at(raw, wire, now)
         self.assertEqual(group(config, publisher.TELEGRAM_GROUP)["proxies"],
@@ -300,7 +327,7 @@ class ProfileTest(unittest.TestCase):
                     Observation(identities[NODE["name"]], "claude", now, now, "success")]
         state = {"records": [asdict(item) for item in records], "outage": False, "round": now,
                  "speed": {}, "latencies": {identities[NODE["name"]]: 0.1}}
-        raw, wire = publisher.guarded_pair(rule_bundle(), nodes, state, "home.test",
+        raw, wire = guarded_pair(rule_bundle(), nodes, state, "home.test",
                                             "https://geo.home.test", now,
                                             operators={NODE["name"]: "移动联通"})["openclash"]
         config = publisher.guarded_at(raw, wire, now)
@@ -786,9 +813,9 @@ class ReleaseTest(unittest.TestCase):
         members = {"sample": {"id": 42, "link": "fixture", "content_hash": "fresh"}}
         fresh_input = publisher.snapshot_stamp(sorted(publisher.native_inventory(members)))
         state = {"records": [], "speed": {}, "latencies": {}, "outage": False}
-        guarded = publisher.guarded_pair(rule_bundle(), [NODE, OTHER], state,
+        guarded = guarded_pair(rule_bundle(), [NODE, OTHER], state,
                                          "home.test", "https://geo.home.test", 1000)
-        fresh = {"batch": "rules", "round": 2, "inventory": fresh_input, "registry": {},
+        fresh = {"batch": "rules", "round": 2, "inventory": fresh_input, "registry": {}, "entry_ipv4_policy": 1,
                  "templates": {kind: raw for kind, (raw, _) in guarded.items()},
                  "snapshots": {raw["x-home-snapshot"]: wire for raw, wire in guarded.values()}}
         old = deepcopy(fresh)

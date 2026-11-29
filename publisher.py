@@ -31,7 +31,14 @@ from urllib.request import (
 
 import yaml
 
-from node_probe import collect_round, explicit_paths, speed_evidence, validate_settings
+from node_probe import (
+    ENTRY_IPV4_HOURS,
+    collect_round,
+    explicit_paths,
+    speed_evidence,
+    validate_settings,
+    verified_ipv4_proxies,
+)
 from qualification import HOUR, Observation, exit_region, qualified_deadlines
 from source_fetch import download_source, source_tunnel
 from state import sync_directory, write_state
@@ -775,12 +782,16 @@ def ai_shortlist(members, identities, exits, latencies, history, incumbent, back
 
 def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, incumbents=None, operators=None,
                  region_hints=None):
+    ipv4 = observations["ipv4_verified"]
+    proxies = verified_ipv4_proxies(proxies, ipv4, now)
     paths = explicit_paths(proxies)
     identities = {name: value[1] for name, value in paths.items()}
     records = [Observation(**item) for item in observations["records"]]
     current_round = observations.get("round")
     ordinary, fresh, businesses = qualified_deadlines(identities, records, now,
         census_outage=observations["outage"], current_round=current_round, region_hints=region_hints)
+    ordinary = {name: min(expiry, ipv4[identities[name]] + ENTRY_IPV4_HOURS * HOUR)
+                for name, expiry in ordinary.items()}
     ordinary = {name: expiry for name, expiry in ordinary.items()
                 if all(hop["name"] in ordinary for hop in paths[name][0])}
     nodes = [node for node in proxies if node["name"] in ordinary]
@@ -1255,6 +1266,7 @@ def build_preview(args, *, native_after=None):
     write_state(path, round_record)
     candidate = {
         "batch": batch, "round": round_record["round"], "outage": round_record["outage"],
+        "entry_ipv4_policy": 1,
         "native_unlock_task": batch_receipt[0],
         "inventory": snapshot_stamp(sorted(source_state)), "registry": registry,
         "templates": {kind: raw for kind, (raw, _) in configs.items()},
@@ -1263,6 +1275,7 @@ def build_preview(args, *, native_after=None):
     write_state(HOME / "guarded-preview.json", candidate)
     print("private guarded preview", batch, "outage", round_record["outage"],
           "healthy nodes", len(next(iter(configs.values()))[1][0]),
+          "entry classes", round_record["entry_counts"],
           "formal download samples", sum(row["valid"] for row in round_record["speed"].values()))
     return candidate
 
@@ -1399,7 +1412,10 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
         artifact = HOME / "guarded-preview.json"
         if not artifact.is_file():
             raise RuntimeError("No verified private guarded preview")
-        pending = {"version": 4, "shares": shares, "candidate": json.loads(artifact.read_bytes()),
+        candidate = json.loads(artifact.read_bytes())
+        if candidate.get("entry_ipv4_policy") != 1:
+            raise RuntimeError("Regenerate the guarded preview with IPv4 entry validation before publication")
+        pending = {"version": 4, "shares": shares, "candidate": candidate,
                    "before": {kind: digest_text(template_path(target).read_text())
                               for kind, target in targets.items()},
                    "script_before": digest_text(initial_script)}

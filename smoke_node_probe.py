@@ -65,6 +65,9 @@ class Origin(BaseHTTPRequestHandler):
 
 
 class FixtureProxy(socketserver.StreamRequestHandler):
+    # The relay reads the socket directly after CONNECT; do not prefetch tunneled bytes.
+    rbufsize = 0
+
     def handle(self):
         request = self.rfile.readline(4096).split()
         if not request:
@@ -105,38 +108,42 @@ def main(cert, key):
         second.targets = {f"{host}:{origin_port}": 0 for host in ("127.0.0.1", "localhost")}
         port = start(second)
         first = socketserver.ThreadingTCPServer(("127.0.0.1", 0), FixtureProxy)
-        first.targets = {f"127.0.0.1:{port}": 0}
+        first.targets = {f"127.0.0.1:{port}": 0, **second.targets}
         first_port = start(first)
         working = "🌐 链式"
         nodes = [
-            {"name": "front", "server": "127.0.0.1", "port": first_port, "type": "http"},
+            {"name": "front", "server": "localhost", "port": first_port, "type": "http"},
             {"name": working, "server": "127.0.0.1", "port": port, "type": "http",
              "dialer-proxy": "front"},
             {"name": "invalid", "server": "127.0.0.1", "port": port, "type": "http",
              "dialer-proxy": "unlisted"},
+            {"name": "v6-only", "server": "::1", "port": port, "type": "http"},
         ]
         base = f"https://127.0.0.1:{origin_port}"
         settings = {"health": [base + "/health", f"https://localhost:{origin_port}/health"],
                     "timeout": 2, "concurrency": 2,
-                    "speed": {"url": base + "/sample", "size": len(PAYLOAD), "budget": len(PAYLOAD),
-                              "sha256": hashlib.sha256(PAYLOAD).hexdigest(), "count": 1,
+                    "speed": {"url": base + "/sample", "size": len(PAYLOAD), "budget": 2 * len(PAYLOAD),
+                              "sha256": hashlib.sha256(PAYLOAD).hexdigest(), "count": 2,
                               "timeout": 3, "minimum_seconds": 0.07}}
         result = collect_round(nodes, settings, {})
         ordinary, _, _ = qualified_deadlines(
             {name: identity for name, (_, identity) in explicit_paths(nodes).items()},
             [Observation(**item) for item in result["records"]], result["census_completed"],
         )
-        assert not result["outage"] and set(ordinary) == {working}, (result["outage"], ordinary)
-        assert sum(row["valid"] for row in result["speed"].values()) == 1
+        assert not result["outage"] and set(ordinary) == {"front", working}, (result["outage"], ordinary)
+        assert result["entry_counts"]["ipv6_only_literal"] == 1
+        assert set(result["ipv4_verified"]) == {explicit_paths(nodes)[name][1] for name in ordinary}
+        assert sum(row["valid"] for row in result["speed"].values()) == 2
         assert sum(first.targets.values()) >= 3 and sum(second.targets.values()) >= 3
         timed = {"size": BLOCKS * len(BLOCK), "window_seconds": 0.55, "minimum_bytes": len(BLOCK),
                  "block_sha256": [hashlib.sha256(BLOCK).hexdigest()] * BLOCKS}
-        settings["speed"] = timed | {"url": base + "/timed/paced", "budget": timed["size"],
-                                     "count": 1, "timeout": 2}
+        settings["speed"] = timed | {"url": base + "/timed/paced", "budget": 2 * timed["size"],
+                                     "count": 2, "timeout": 2}
         observed = collect_round(nodes, settings, {})
-        [sample] = observed["speed"].values()
-        assert sample["valid"] and sample["reason"] == "window_completed", sample
-        assert len(BLOCK) <= sample["payload_bytes"] < timed["size"] and sample["duration"] == 0.55, sample
+        assert len(observed["speed"]) == 2
+        for sample in observed["speed"].values():
+            assert sample["valid"] and sample["reason"] == "window_completed", sample
+            assert len(BLOCK) <= sample["payload_bytes"] < timed["size"] and sample["duration"] == 0.55, sample
         for mode, reason, verified in (
                 ("cut", "incomplete_payload", len(BLOCK)),
                 ("corrupt", "wrong_payload", len(BLOCK)),

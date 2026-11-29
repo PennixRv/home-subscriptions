@@ -4,7 +4,9 @@ import hashlib
 import http.client
 import json
 import re
+import socket as net
 import ssl
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict, dataclass
@@ -23,6 +25,7 @@ from source_fetch import core_tunnel
 RESERVED = {"DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL"}
 DOWNLOAD_BLOCK = 64 * 1024
 TRANSIENT_SPEED = {"response_timeout", "response_failure"}
+ENTRY_IPV4_HOURS = 12
 
 
 class ProbeDeadline(TimeoutError):
@@ -63,6 +66,69 @@ def explicit_paths(proxies):
             # An unusable dialer path is not a candidate, even if an old sample exists.
             continue
     return result
+
+
+def server_ip(server):
+    try:
+        ip = ip_address(server.removeprefix("[").removesuffix("]"))
+    except ValueError:
+        return None
+    return getattr(ip, "ipv4_mapped", None) or ip
+
+
+def address_available(host, family):
+    try:
+        return bool(net.getaddrinfo(host, None, family, net.SOCK_STREAM))
+    except net.gaierror as exc:
+        if exc.errno in {net.EAI_NONAME, getattr(net, "EAI_NODATA", None)}:
+            return False
+        return None
+
+
+def domain_entry(host):
+    ipv4 = address_available(host, net.AF_INET)
+    if ipv4 is True:
+        return "ipv4_candidate"
+    # A temporary resolver failure, or a missing A without a positive AAAA,
+    # does not prove that the entry is IPv6-only.
+    if (ipv4 is False and address_available(host, net.AF_INET6) is True
+            and address_available(host, net.AF_INET) is False):
+        return "ipv6_only_dns"
+    return "unconfirmed_dns"
+
+
+def ipv4_probe_paths(paths, concurrency):
+    """Classify the actual first hop, not the final hop or its exit IP."""
+    paths = {name: (path, identity) for name, (path, identity) in paths.items()
+             if isinstance(path[0].get("server"), str) and path[0]["server"]}
+    hosts = sorted({path[0]["server"] for path, _ in paths.values()
+                    if server_ip(path[0]["server"]) is None and path[0].get("ip-version") != "ipv6"})
+    with ThreadPoolExecutor(max_workers=concurrency) as executor:
+        resolutions = dict(zip(hosts, executor.map(domain_entry, hosts), strict=True))
+    eligible, counts = {}, Counter()
+    for name, (path, identity) in paths.items():
+        hop = path[0]
+        ip = server_ip(hop["server"])
+        if ip is not None:
+            status = "ipv4_candidate" if ip.version == 4 else "ipv6_only_literal"
+        elif hop.get("ip-version") == "ipv6":
+            status = "ipv6_only_config"
+        else:
+            status = resolutions[hop["server"]]
+        counts[status] += 1
+        if status.startswith("ipv6_only_"):
+            continue
+        # Pin only the probe copy, not the source, identity, or published node.
+        eligible[name] = ([hop | {"ip-version": "ipv4"}, *path[1:]], identity)
+    return eligible, dict(counts)
+
+
+def verified_ipv4_proxies(proxies, verified, now):
+    paths = explicit_paths(proxies)
+    valid = {name for name, (_, identity) in paths.items()
+             if identity in verified and 0 <= now - verified[identity] < ENTRY_IPV4_HOURS * HOUR}
+    return [node for node in proxies if node["name"] in valid
+            and all(hop["name"] in valid for hop in paths[node["name"]][0])]
 
 
 @contextmanager
@@ -324,10 +390,14 @@ def controlled_targets(settings):
 
 def collect_round(proxies, settings, prior):
     """Keep positive observations; declare negatives only with full controls."""
-    paths = explicit_paths(proxies)
+    paths, entry_counts = ipv4_probe_paths(explicit_paths(proxies), settings["concurrency"])
     started = epoch_ms()
     ended = started
+    offered = {identity for _, identity in paths.values()}
+    verified = {identity: stamp for identity, stamp in prior.get("ipv4_verified", {}).items()
+                if identity in offered and 0 <= started - stamp < ENTRY_IPV4_HOURS * HOUR}
     record = {"version": 1, "round": started, "outage": True,
+              "ipv4_verified": verified, "entry_counts": entry_counts,
               "records": [item for item in prior.get("records", [])
                           if item["metric"] == "health" and started - 24 * HOUR <= item["observed_at"] <= started],
               "speed": {key: value for key, value in prior.get("speed", {}).items()
@@ -364,6 +434,11 @@ def collect_round(proxies, settings, prior):
         first = [Observation(item.identity, item.metric, item.round_started, item.observed_at, "unknown")
                  if item.result == "failed" else item for item in first]
     reachable = {item.identity for item in first if item.metric == "health" and item.result == "success"}
+    for item in first:
+        if item.metric == "health" and item.result == "success":
+            verified[item.identity] = item.observed_at
+        elif item.metric == "health" and item.result == "failed":
+            verified.pop(item.identity, None)
     if not reachable and all(item.result != "failed" for item in first):
         return record
     record["outage"] = not complete

@@ -12,14 +12,17 @@ from node_probe import (
     DOWNLOAD_BLOCK,
     Throughput,
     collect_round,
+    domain_entry,
     exit_probe,
     explicit_paths,
     health_probe,
+    ipv4_probe_paths,
     measure_download,
     sample_speed,
     speed_band,
     speed_evidence,
     validate_settings,
+    verified_ipv4_proxies,
 )
 from qualification import HOUR, Observation
 from source_fetch import owns_listener
@@ -85,6 +88,65 @@ class ProbeTest(unittest.TestCase):
         self.assertNotEqual(paths["child"][1], changed["child"][1])
         self.assertEqual(explicit_paths([child]), {})
         self.assertEqual(explicit_paths([NODE | {"dialer-proxy": "child"}, child]), {})
+
+    def test_dns_requires_confirmed_absence_of_ipv4_and_positive_ipv6(self):
+        ipv4, ipv6 = socket.AF_INET, socket.AF_INET6
+        for answers, expected in (
+            ({ipv4: [object()]}, "ipv4_candidate"),
+            ({ipv4: socket.gaierror(socket.EAI_NONAME, "no address"), ipv6: [object()]}, "ipv6_only_dns"),
+            ({ipv4: socket.gaierror(socket.EAI_AGAIN, "temporary failure"), ipv6: [object()]}, "unconfirmed_dns"),
+            ({ipv4: socket.gaierror(socket.EAI_NONAME, "no address"), ipv6: []}, "unconfirmed_dns"),
+        ):
+            def resolve(host, port, family, kind, answers=answers):
+                value = answers[family]
+                if isinstance(value, Exception):
+                    raise value
+                return value
+
+            with self.subTest(expected=expected), patch("node_probe.net.getaddrinfo", side_effect=resolve):
+                self.assertEqual(domain_entry("dns.test"), expected)
+        with patch("node_probe.address_available", side_effect=[False, True, True]):
+            self.assertEqual(domain_entry("dns.test"), "unconfirmed_dns")
+
+    def test_ipv4_probe_pins_only_first_hop_and_excludes_hard_ipv6_entries(self):
+        front = NODE | {"server": "dual.test", "ip-version": "ipv6-prefer"}
+        child = NODE | {"name": "child", "server": "2001:db8::2", "dialer-proxy": "main"}
+        nodes = [front, child, NODE | {"name": "literal", "server": "[2001:db8::1]"},
+                 NODE | {"name": "config", "server": "dual.test", "ip-version": "ipv6"},
+                 NODE | {"name": "dns", "server": "v6.test"},
+                 NODE | {"name": "unconfirmed", "server": "temporary.test"},
+                 NODE | {"name": "mapped", "server": "::ffff:192.0.2.2"}]
+        states = {"dual.test": "ipv4_candidate", "v6.test": "ipv6_only_dns",
+                  "temporary.test": "unconfirmed_dns"}
+        paths = explicit_paths(nodes)
+        with patch("node_probe.domain_entry", side_effect=states.__getitem__) as resolve:
+            eligible, counts = ipv4_probe_paths(paths, 2)
+        self.assertEqual(set(eligible), {"main", "child", "unconfirmed", "mapped"})
+        self.assertEqual(counts["ipv6_only_dns"], 1)
+        self.assertEqual(resolve.call_count, 3)
+        self.assertEqual(eligible["child"], ([front | {"ip-version": "ipv4"}, child], paths["child"][1]))
+        self.assertEqual(front["ip-version"], "ipv6-prefer")
+
+    def test_ipv6_only_transition_revokes_even_old_ipv4_proof_during_outage(self):
+        blocked = NODE | {"name": "newly-v6", "server": "only6.test"}
+        maybe = NODE | {"name": "temporary", "server": "transient.test"}
+        old = NODE | {"name": "before-policy"}
+        proxies = [blocked, maybe, old]
+        paths = explicit_paths(proxies)
+        now = 24 * HOUR
+        previous = {"ipv4_verified": {paths[n][1]: now - HOUR for n in ("newly-v6", "temporary")},
+                    "records": [{"identity": ident, "metric": "health", "observed_at": now - HOUR}
+                                for _, ident in paths.values()]}
+        dns = {"only6.test": "ipv6_only_dns", "transient.test": "unconfirmed_dns"}
+        with (patch("node_probe.domain_entry", side_effect=dns.__getitem__),
+              patch("node_probe.epoch_ms", return_value=now),
+              patch("node_probe.controlled_targets", return_value=[]),
+              patch("node_probe.collect_node") as collect):
+            record = collect_round(proxies, {"health": ["a", "b"], "concurrency": 1}, previous)
+        self.assertTrue(record["outage"])
+        collect.assert_not_called()
+        self.assertEqual(verified_ipv4_proxies(proxies, record["ipv4_verified"], now), [maybe])
+        self.assertEqual(verified_ipv4_proxies(proxies, record["ipv4_verified"], now + 12 * HOUR), [])
 
     def test_formal_speed_needs_expected_bytes_and_window(self):
         payload = b"example chunk" * 128
@@ -155,6 +217,7 @@ class ProbeTest(unittest.TestCase):
             result = collect_round([NODE], {"concurrency": 1, "health": ["a", "b"]}, {})
         self.assertTrue(result["outage"])
         self.assertEqual(result["records"][0]["result"], "success")
+        self.assertEqual(verified_ipv4_proxies([NODE], result["ipv4_verified"], result["census_completed"]), [NODE])
 
     def test_download_attempts_with_invalid_results_still_rotate(self):
         paths = {"A": ([NODE], "a"), "B": ([NODE], "b")}
