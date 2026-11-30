@@ -233,7 +233,8 @@ class ProfileTest(unittest.TestCase):
             task("r1", "job", "speed_test", "completed", unlock_at, result=result)
             for index, name in enumerate(sources, 1):
                 db.execute("INSERT INTO airports(id,name,enabled,success_count,last_run_time) VALUES(?,?,1,?,?)",
-                           (index, name, 2 if index == 1 else 1, source_at.isoformat()))
+                           (index, name, 2 if index == 1 else 1,
+                            (source_at + timedelta(seconds=3)).isoformat()))
                 task(f"source-{index}", name, "sub_update", "completed", source_at, message=complete)
             db.commit()
 
@@ -243,6 +244,7 @@ class ProfileTest(unittest.TestCase):
             initial, _, proof, degraded, revision = inputs()
             self.assertEqual(set(initial), {"one", "two", "three"})
             self.assertEqual(degraded, [])
+            self.assertEqual(proof[sources[0]]["at"], (source_at + timedelta(seconds=1)).isoformat())
             release = publisher.HOME / "guarded-release.json"
             release.write_text(json.dumps({"sources": proof}))
             db.execute("DELETE FROM nodes WHERE id=2")
@@ -260,11 +262,16 @@ class ProfileTest(unittest.TestCase):
             release.write_text(json.dumps({"sources": settled}))
             failure_at = source_at + timedelta(minutes=5)
             task("failure", sources[0], "sub_update", "error", failure_at, message="fixture")
+            db.execute("UPDATE airports SET last_run_time=? WHERE id=1",
+                       ((failure_at + timedelta(seconds=3)).isoformat(),))
             db.commit()
             _, _, retained, degraded, changed = inputs()
             self.assertEqual(degraded, [sources[0]])
             self.assertEqual(retained, settled)
             self.assertNotEqual(changed, revision)
+            db.execute("UPDATE airports SET last_run_time=NULL WHERE id=1")
+            db.commit()
+            self.assertEqual(inputs()[2:4], (settled, [sources[0]]))
             db.execute("UPDATE airports SET url='changed' WHERE id=1")
             db.commit()
             with self.assertRaisesRegex(publisher.NativeUnlockPending, "completeness is not verified"):

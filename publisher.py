@@ -499,12 +499,9 @@ def guarded_inputs(job, phase, *, after=None):
             actual = {row[0] for row in db.execute("SELECT id FROM nodes WHERE source_id=?", (airport,))}
             if len(actual) != expected or actual != {row["id"] for row in current.values()}:
                 raise NativeUnlockPending("Native source committed count and inventory disagree")
-            committed = native_time(stamp)
-            if committed is None or not now - NATIVE_MAX_AGE <= committed <= start:
-                raise NativeUnlockPending("Waiting for current source commits before the unlock census")
 
             latest = db.execute(
-                """SELECT id,status,started_at,completed_at,message FROM tasks
+                """SELECT id,status,started_at,completed_at,message,trigger FROM tasks
                    WHERE type='sub_update' AND name=? ORDER BY created_at DESC,id DESC LIMIT 1""",
                 (source,),
             ).fetchone()
@@ -512,22 +509,27 @@ def guarded_inputs(job, phase, *, after=None):
                 raise NativeUnlockPending("Waiting for source update terminal evidence")
             message = latest["message"] if isinstance(latest["message"], str) else ""
             began, ended = native_time(latest["started_at"]), native_time(latest["completed_at"])
-            complete = (latest["status"] == "completed" and SOURCE_COMPLETE.fullmatch(message)
-                        and began is not None and ended is not None and began <= committed <= ended <= start)
+            if began is None or ended is None or not began <= ended <= start:
+                raise NativeUnlockPending("Waiting for source update completed before the unlock census")
+            complete = latest["status"] == "completed" and SOURCE_COMPLETE.fullmatch(message)
             incomplete = (latest["status"] == "completed" and message.endswith(SOURCE_INCOMPLETE)
-                          and began is not None and ended is not None and began <= committed <= ended <= start)
+                          and SOURCE_COMPLETE.fullmatch(message.removesuffix(SOURCE_INCOMPLETE) + ")"))
             failed = latest["status"] in ("error", "failed", "cancelled")
+            # The scheduler records its own run time after either success or failure and resets it
+            # on re-registration. Only the exact successful task can establish freshness.
+            stamp_time = native_time(stamp)
+            observed = (stamp_time is not None and began <= stamp_time <= start
+                        and (latest["trigger"] == "scheduled" or stamp_time <= ended))
             fingerprint = snapshot_stamp([airport, settings, global_settings, sorted(native_inventory(current))])
-            if complete and committed >= cycle:
-                sources[source] = {"input": fingerprint, "at": committed.isoformat(), "task": latest["id"]}
+            if complete and observed and max(cycle, now - NATIVE_MAX_AGE) <= ended:
+                sources[source] = {"input": fingerprint, "at": ended.isoformat(), "task": latest["id"]}
             else:
                 receipt = previous.get(source) or {}
                 verified = native_time(receipt.get("at"))
                 if (not (complete or incomplete or failed) or receipt.get("input") != fingerprint
-                        or verified is None or not now - NATIVE_MAX_AGE <= verified <= committed
+                        or verified is None or not now - NATIVE_MAX_AGE <= verified <= ended
                         or (complete and latest["id"] != receipt.get("task"))
-                        or (failed and verified != committed)
-                        or (not complete and (began is None or ended is None or not verified <= began <= ended <= start))):
+                        or (not complete and verified > began)):
                     raise NativeUnlockPending("Native source completeness is not verified")
                 sources[source] = receipt
                 degraded.append(source)
