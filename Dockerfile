@@ -8,6 +8,6 @@ WORKDIR /app
 COPY --from=mihomo /mihomo /usr/local/bin/mihomo
 # Match SublinkPro v1.3.1's source transport without changing the validation core.
 COPY --from=mihomo-source /mihomo /usr/local/bin/mihomo-source
-COPY --chmod=0644 LICENSE publisher.py schedule.py source_fetch.py state.py validation.py qualification.py node_probe.py home-managed.js guarded-profile.js /app/
+COPY --chmod=0644 LICENSE publisher.py schedule.py download_guard.py source_fetch.py state.py validation.py qualification.py node_probe.py home-managed.js guarded-profile.js /app/
 USER 1000:1000
 CMD ["python3", "/app/schedule.py"]

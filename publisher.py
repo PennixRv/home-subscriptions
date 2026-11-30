@@ -52,6 +52,12 @@ SPOOL = Path("/validation")
 PREFIX = ""
 ROOTS = ("openclash", "flclash")
 PHONE = "flclash-phone"
+DOWNLOAD_PROFILES = (*ROOTS, PHONE)
+DOWNLOAD_ADMISSION = "guarded-download.json"
+DOWNLOAD_FENCE = ".guarded-download.lock"
+DOWNLOAD_DYNAMIC = ("proxies", "proxy-groups")
+DOWNLOAD_MAX_BODY = 16 * 1024 * 1024
+DOWNLOAD_MAX_ADMISSION = 2 * 1024 * 1024
 PHONE_DRAFT = {"mode": "rule", "proxies": [], "proxy-groups": [], "rules": ["MATCH,REJECT"]}
 ROOT_DNS = {kind: {} for kind in ROOTS}
 PC_TUN_MTU = None
@@ -97,7 +103,8 @@ def load_configuration(path):
     config = json.loads(path.read_bytes())
     fields = {"api", "verify_origin", "geo_origin", "domain", "prefix", "sources",
               "inventory_cidr", "dns_overrides"}
-    if not isinstance(config, dict) or set(config) - {"probes", "pc_tun_mtu", "native_unlock_job"} != fields:
+    if not isinstance(config, dict) or set(config) - {"probes", "pc_tun_mtu", "native_unlock_job",
+                                                       "guard_downloads"} != fields:
         raise ValueError("Invalid publisher configuration keys")
 
     for key in ("api", "verify_origin", "geo_origin"):
@@ -130,12 +137,16 @@ def load_configuration(path):
     job = config.get("native_unlock_job")
     if job is not None and (not isinstance(job, str) or not job.strip() or len(job) > 128):
         raise ValueError("Invalid native unlock job name")
+    guard_downloads = config.get("guard_downloads", False)
+    if type(guard_downloads) is not bool or (guard_downloads and (
+            API != "http://sublinkpro:8000" or set(ROOT_DNS) != set(DOWNLOAD_PROFILES))):
+        raise ValueError("Download admission requires the private Compose origin and all three shares")
     return argparse.Namespace(domain=config["domain"], geo_origin=config["geo_origin"], native_unlock_job=job,
-                              verify_origin=config["verify_origin"],
+                              verify_origin=config["verify_origin"], guard_downloads=guard_downloads,
                               probes=validate_settings(config["probes"]) if "probes" in config else None)
 
 
-def request(url, key=None, form=None, body=None, update_hours=None):
+def request(url, key=None, form=None, body=None, update_hours=None, *, direct=False, limit=None):
     headers = {"X-API-Key": key} if key else {}
     data = None
     if form is not None:
@@ -144,14 +155,17 @@ def request(url, key=None, form=None, body=None, update_hours=None):
     if body is not None:
         headers["Content-Type"] = "application/json"
         data = json.dumps(body).encode()
-    opener = MANAGEMENT_HTTP.open if key else urlopen
+    opener = MANAGEMENT_HTTP.open if key or direct else urlopen
     with opener(Request(url, data, headers), timeout=30) as response:
         if update_hours is not None and (
             response.headers.get("profile-update-interval") != str(update_hours)
             or "subscription-userinfo" not in response.headers
         ):
             raise ValueError("Unexpected native subscription response headers")
-        return response.read()
+        payload = response.read() if limit is None else response.read(limit + 1)
+        if limit is not None and len(payload) > limit:
+            raise RuntimeError("Native subscription exceeds the approved download size")
+        return payload
 
 
 def api(key, endpoint, form=None, body=None):
@@ -1080,16 +1094,70 @@ def guarded_at(raw, wire, stamp):
             "proxies": [node for node in proxies if node["name"] in active], "proxy-groups": result}
 
 
-def guarded_readback(origin, share, raw, wire):
+class UniqueGuardedKeys(yaml.CSafeLoader):
+    def construct_mapping(self, node, deep=False):
+        if len(node.value) != len({self.construct_object(k, deep=deep) for k, _ in node.value}):
+            raise ValueError("Duplicate YAML key")
+        return super().construct_mapping(node, deep)
+
+
+def parse_guarded_payload(payload):
+    if not payload or len(payload) > DOWNLOAD_MAX_BODY:
+        raise ValueError("Invalid guarded body size")
+    # Native output contains no aliases. Reject them before any canonical expansion.
+    if any(isinstance(event, yaml.AliasEvent) for event in yaml.parse(payload, Loader=yaml.CSafeLoader)):
+        raise ValueError("Unexpected YAML alias")
+    return yaml.load(payload, Loader=UniqueGuardedKeys)
+
+
+def guarded_readback(origin, share, raw, wire, *, direct=False):
     started = epoch_ms()
-    payload = request(origin + share, update_hours=UPDATE_HOURS)
+    bounded = {"direct": True, "limit": DOWNLOAD_MAX_BODY} if direct else {}
+    payload = request(origin + share, update_hours=UPDATE_HOURS, **bounded)
     finished = epoch_ms()
     deadlines = set(wire[2].values()) | {value for entries in wire[3].values() for value in entries.values()}
     stamps = {started, *(deadline for deadline in deadlines if started < deadline <= finished)}
-    document = yaml.safe_load(payload)
-    if finished < started or not any(document == guarded_at(raw, wire, stamp) for stamp in stamps):
+    document = parse_guarded_payload(payload) if direct else yaml.safe_load(payload)
+    normalize_content = snapshot_stamp if direct else lambda config: config
+    observed = normalize_content(document)
+    if finished < started or not any(observed == normalize_content(guarded_at(raw, wire, stamp)) for stamp in stamps):
         raise RuntimeError("Native guarded subscription differs from verified observations")
     return payload
+
+
+def download_admission(candidate, shares):
+    """Seal only the three native identities and the independently checked wire."""
+    if set(shares) != set(DOWNLOAD_PROFILES) or set(candidate["templates"]) != set(shares):
+        raise RuntimeError("Download admission requires exactly the three native shares")
+    profiles = {}
+    for kind, share in shares.items():
+        match = re.fullmatch(r"/c/\?token=([A-Za-z0-9_-]{32})&client=mihomo", share["url"])
+        if not match:
+            raise RuntimeError("Unsupported native share identity for download admission")
+        token = digest_text(match[1].lower())
+        if token in profiles:
+            raise RuntimeError("Duplicate native share identity for download admission")
+        raw = candidate["templates"][kind]
+        stamp = raw["x-home-snapshot"]
+        wire = candidate["snapshots"][stamp]
+        if not guarded_at(raw, wire, epoch_ms())["proxies"]:
+            raise RuntimeError("Download admission has no currently qualified path")
+        static = {k: v for k, v in raw.items() if k not in (*DOWNLOAD_DYNAMIC, "x-home-snapshot")}
+        profiles[token] = {"kind": kind, "stamp": stamp, "static": snapshot_stamp(static), "wire": wire}
+    admission = {"version": 1, "round": candidate["round"], "batch": candidate["batch"], "profiles": profiles}
+    if len(json.dumps(admission, ensure_ascii=False, separators=(",", ":")).encode()) >= DOWNLOAD_MAX_ADMISSION:
+        raise RuntimeError("Download admission exceeds the approved state size")
+    return admission
+
+
+def verify_public_geo(origin, staging):
+    for name in GEO.values():
+        expected = (staging / name).read_bytes()
+        with MANAGEMENT_HTTP.open(Request(f"{origin}/{name}", headers={"Accept-Encoding": "identity"}),
+                                  timeout=30) as response:
+            if (response.status != 200 or response.headers.get("Content-Encoding", "identity") != "identity"
+                    or response.read(len(expected) + 1) != expected):
+                raise RuntimeError("Public rule database differs from the staged batch")
 
 
 def verify_active(members, expires, started, finished):
@@ -1566,6 +1634,9 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
     script_digest = digest_text(script)
     if set(snapshots) != {raw["x-home-snapshot"] for raw in candidate["templates"].values()}:
         raise RuntimeError("Guarded preview has unrelated snapshot payloads")
+    download_guard = getattr(args, "guard_downloads", False)
+    if download_guard:
+        download_admission(candidate, shares)
 
     def verify_inventory(phase):
         if not candidate.get("source_revision"):
@@ -1613,13 +1684,15 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
         write_state(journal, pending)
 
     verify_inventory("preflight-sources")
-    with TemporaryDirectory(dir=SPOOL, prefix="run-") as temp:
+    with (TemporaryDirectory(dir=SPOOL, prefix="run-") as temp,
+          ((HOME / DOWNLOAD_FENCE).open("a") if download_guard else nullcontext()) as download_fence):
         staging = Path(temp)
         preflight(staging)
         if managed_script(key) != (script_id, initial_script) or roots() != shares:
             raise RuntimeError("Guarded native identity changed before publication")
         verify_guarded_baseline(pending, targets, initial_script)
         pending.pop("in_flight", None)
+        pending.pop("admission_round", None)
         write_state(journal, pending)
         # Fallback templates are safe without the new script; apply the shared script last.
         for kind, target in targets.items():
@@ -1637,28 +1710,48 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
             apply_step("script", lambda: api(key, "script/update", body={"id": script_id, "name": PREFIX + "managed",
                        "version": script_digest, "content": script}), lambda: managed_script(key) == (script_id, script))
         for kind, raw in candidate["templates"].items():
-            profile = guarded_readback(args.verify_origin, shares[kind]["url"], raw,
-                                       snapshots[raw["x-home-snapshot"]])
+            origin = API if download_guard else args.verify_origin
+            profile = guarded_readback(origin, shares[kind]["url"], raw,
+                                       snapshots[raw["x-home-snapshot"]],
+                                       **({"direct": True} if download_guard else {}))
             check_core(staging, kind, "guarded-native", profile)
-        verify_inventory("confirm-sources")
-        if (roots("confirm-bindings") != shares or managed_script(key) != (script_id, script) or any(
-                not template_matches(target, dump_profile(candidate["templates"][kind]))
-                for kind, target in targets.items())):
-            raise RuntimeError("Guarded native state drifted during readback")
-        write_state(HOME / "numbering.json", candidate["registry"])
-        write_state(HOME / "shares.json", shares)
+
+        def confirm_native():
+            verify_inventory("confirm-sources")
+            if (roots("confirm-bindings") != shares or managed_script(key) != (script_id, script) or any(
+                    not template_matches(target, dump_profile(candidate["templates"][kind]))
+                    for kind, target in targets.items())):
+                raise RuntimeError("Guarded native state drifted during readback")
+
+        confirm_native()
         nodes, groups, _, _ = next(iter(snapshots.values()))
         paths = explicit_paths(nodes)
         incumbents = {group["name"]: paths[group["proxies"][0]][1] for group in groups
                       if group["name"] in {f"{name} 自动" for name in AI}
                       and group["proxies"][0] in paths}
-        write_state(HOME / "guarded-release.json", {"round": candidate["round"], "batch": candidate["batch"],
-                                                     "native_unlock_task": candidate.get("native_unlock_task"),
-                                                     "sources": candidate["verified_sources"],
-                                                     "source_fields": candidate["source_fields"],
-                                                     "degraded_sources": candidate["degraded_sources"],
-                                                     "ai_incumbents": incumbents,
-                                                   "script": script_digest})
+        release_record = {"round": candidate["round"], "batch": candidate["batch"],
+                          "native_unlock_task": candidate.get("native_unlock_task"),
+                          "sources": candidate["verified_sources"], "source_fields": candidate["source_fields"],
+                          "degraded_sources": candidate["degraded_sources"], "ai_incumbents": incumbents,
+                          "script": script_digest}
+        if download_guard:
+            if (RULES / "current").resolve(strict=True).name != candidate["batch"]:
+                raise RuntimeError("Rule batch changed before download admission")
+            admission = download_admission(candidate, shares)
+            fcntl.flock(download_fence, fcntl.LOCK_EX)
+            pending["admission_round"] = admission["round"]
+            write_state(journal, pending)
+            write_state(HOME / DOWNLOAD_ADMISSION, admission)
+            for kind, raw in candidate["templates"].items():
+                guarded_readback(args.verify_origin, shares[kind]["url"], raw,
+                                 snapshots[raw["x-home-snapshot"]], direct=True)
+            verify_public_geo(args.geo_origin, staging)
+            confirm_native()
+            if (RULES / "current").resolve(strict=True).name != candidate["batch"]:
+                raise RuntimeError("Rule batch changed during formal download readback")
+        write_state(HOME / "numbering.json", candidate["registry"])
+        write_state(HOME / "shares.json", shares)
+        write_state(HOME / "guarded-release.json", release_record)
         (HOME / "guarded-bindings.json").unlink(missing_ok=True)
         journal.unlink()
         sync_directory(journal.parent)

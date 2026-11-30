@@ -60,3 +60,29 @@ services:
     security_opt: ["no-new-privileges:true"]
     volumes:
       - *validation
+  download-guard:
+    profiles: ["download-guard"]
+    image: "${SUBSCRIPTIONS_IMAGE:?candidate image required}"
+    command: ["python3", "/app/download_guard.py"]
+    restart: unless-stopped
+    user: "${PUBLISHER_USER:-1000:1000}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ports:
+      - "${DOWNLOAD_GUARD_BIND:-127.0.0.1}:18086:8080"
+    environment:
+      DOWNLOAD_GUARD_ROUTER: "${DOWNLOAD_GUARD_ROUTER:-127.0.0.1}"
+      DOWNLOAD_GUARD_BACKEND: "${DOWNLOAD_GUARD_BACKEND:-172.30.0.2}"
+      DOWNLOAD_GUARD_IDENTITIES: "${DOWNLOAD_GUARD_IDENTITIES:-}"
+      DOWNLOAD_GUARD_LEAD_MINUTES: "${DOWNLOAD_GUARD_LEAD_MINUTES:-120}"
+    volumes:
+      - {type: bind, source: "${PUBLISHER_STATE:?}", target: /publisher-state, read_only: true, bind: {create_host_path: false}}
+    healthcheck:
+      test: ["CMD", "python3", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8080/healthz', timeout=2).close()"]
+      interval: 30s
+      timeout: 4s
+      retries: 2
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}

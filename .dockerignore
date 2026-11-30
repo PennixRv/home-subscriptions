@@ -4,6 +4,7 @@
 !LICENSE
 !publisher.py
 !schedule.py
+!download_guard.py
 !source_fetch.py
 !state.py
 !validation.py

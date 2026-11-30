@@ -1,6 +1,7 @@
 """Exercise the actual Compose file exchange using synthetic, private inputs."""
 
 import fcntl
+import json
 import os
 import sqlite3
 import subprocess
@@ -98,6 +99,13 @@ def main():
             return subprocess.run([*command, *arguments], env=env, timeout=180, check=True, **options)
 
         compose("config", "-q")
+        config = json.loads(compose("--profile", "download-guard", "config", "--format", "json",
+                                    text=True, capture_output=True).stdout)
+        guard = config["services"]["download-guard"]
+        assert guard["read_only"] and guard["image"] == settings["SUBSCRIPTIONS_IMAGE"]
+        (state_mount,) = guard["volumes"]
+        assert state_mount["target"] == "/publisher-state" and state_mount["read_only"]
+        assert state_mount["source"] == settings["PUBLISHER_STATE"]
         path = Path(settings["SUBLINK_DB"]) / "sublink.db"
         with closing(sqlite3.connect(path)) as live, Path(settings["RULES_STATE"], ".publish.lock").open("w") as lock:
             live.execute("PRAGMA journal_mode=WAL")
