@@ -34,7 +34,7 @@ def publish_cycle(args, key, guarded, *, slot=None):
     if guarded:
         candidate = publisher.preview(args, native_after=slot.replace(minute=0)) if slot else publisher.preview(args)
         publisher.run_guarded(args, key)
-        return not candidate["outage"]
+        return not (candidate["outage"] or candidate.get("degraded_sources"))
     else:
         publisher.run(args, key)
         return True
@@ -61,9 +61,10 @@ def attempt(slot, home, publish, *, guarded=False, now=None):
         write_state(marker, record)
         try:
             result = publish()
-        except publisher.NativeUnlockPending:
+        except publisher.NativeUnlockPending as error:
             write_state(marker, {**record, "status": "waiting_native",
                                  "retry_after": (now + timedelta(minutes=5)).isoformat()})
+            print(f"Scheduled publication waiting: {error}", flush=True)
         except Exception as error:  # noqa: BLE001 - record failed slot and redact external errors
             write_state(marker, {**record, "status": "failed"})
             message = str(error) if type(error) is RuntimeError else type(error).__name__

@@ -58,6 +58,8 @@ class RuntimeTest(unittest.TestCase):
             preview.assert_called_once_with("settings")
             guarded.assert_called_once_with("settings", "key")
             legacy.assert_not_called()
+            preview.return_value = {"outage": False, "degraded_sources": ["source-a"]}
+            self.assertFalse(schedule.publish_cycle("settings", "key", True))
 
     def test_degraded_slot_retries_without_overriding_pending_native_write(self):
         start = datetime(2026, 1, 2, 0, 5, tzinfo=schedule.ZONE)

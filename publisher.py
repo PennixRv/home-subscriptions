@@ -18,7 +18,7 @@ from math import isfinite
 from pathlib import Path
 from shutil import copyfile
 from tempfile import TemporaryDirectory
-from time import time_ns
+from time import sleep, time_ns
 from unicodedata import normalize
 from urllib.parse import urlencode, urlsplit
 from urllib.request import (
@@ -81,6 +81,15 @@ class NoRedirect(HTTPRedirectHandler):
 
 MANAGEMENT_HTTP = build_opener(ProxyHandler({}), NoRedirect())
 LOGGER = logging.getLogger(__name__)
+SOURCE_SETTINGS = (
+    'url, user_agent, request_headers, download_with_proxy, proxy_link, skip_tls_verify, '
+    '"group", node_name_whitelist, node_name_blacklist, protocol_whitelist, protocol_blacklist, '
+    'node_name_preprocess, deduplication_rule, node_name_uniquify, node_name_prefix, '
+    'node_name_intra_uniquify, auto_fill_country, backfill_existing_country'
+)
+SOURCE_COMPLETE = re.compile(r"订阅更新完成 \(新增: \d+, 更新: \d+, 已存在或跳过: \d+, 删除: \d+\)")
+SOURCE_INCOMPLETE = "。本次获取或转换不完整，已保留未匹配的旧节点)"
+NATIVE_MAX_AGE = timedelta(hours=7)
 
 
 def load_configuration(path):
@@ -152,44 +161,73 @@ def api(key, endpoint, form=None, body=None):
     return response.get("data")
 
 
-def snapshot():
-    with closing(sqlite3.connect(DB.as_uri() + "?mode=ro", uri=True, timeout=10)) as db:
-        db.row_factory = sqlite3.Row
-        records = db.execute(
-            """SELECT n.id, n.link, n.link_name, n.link_country, n.delay_status, n.latency_check_at,
-                      n.speed, n.speed_status, n.speed_check_at,
-                      n.unlock_summary, n.unlock_check_at, n.landing_ip, n.content_hash, a.name AS source
-               FROM nodes n JOIN airports a ON n.source_id=a.id
-               JOIN subcription_airports sa ON sa.airport_id=a.id
-               JOIN subcriptions s ON s.id=sa.subcription_id
-               WHERE a.name IN (?, ?) AND s.name=?
-                 AND s.deleted_at IS NULL ORDER BY n.id""",
-            (*SOURCES, PREFIX + "inventory"),
-        ).fetchall()
+def read_native(phase, read):
+    """Retry only a fenced read transaction, never the native write around it."""
+    for attempt in range(2):
+        try:
+            with closing(sqlite3.connect(DB.as_uri() + "?mode=ro", uri=True, timeout=4.9)) as db:
+                db.row_factory = sqlite3.Row
+                db.execute("BEGIN")
+                result = read(db)
+        except sqlite3.Error as error:
+            code = getattr(error, "sqlite_errorcode", None)
+            symbol = getattr(error, "sqlite_errorname", "")
+            retry = (attempt == 0 and type(code) is int
+                     and (code & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED))
+            LOGGER.warning("Native SQLite read phase=%s code=%s type=%s result=%s", phase,
+                           code if type(code) is int else "unknown",
+                           symbol if isinstance(symbol, str)
+                           and re.fullmatch(r"SQLITE_[A-Z0-9_]+", symbol) else "unknown",
+                           "retry" if retry else "stopped")
+            if not retry:
+                raise RuntimeError(f"Native SQLite read stopped at {phase}") from None
+            sleep(0.05)
+        else:
+            if attempt:
+                LOGGER.warning("Native SQLite read phase=%s result=recovered", phase)
+            return result
+
+
+def inventory_rows(db, *, allow_empty_source=False):
+    records = db.execute(
+        """SELECT n.id, n.link, n.link_name, n.link_country, n.delay_status, n.latency_check_at,
+                  n.speed, n.speed_status, n.speed_check_at,
+                  n.unlock_summary, n.unlock_check_at, n.landing_ip, n.content_hash, a.name AS source
+           FROM nodes n JOIN airports a ON n.source_id=a.id
+           JOIN subcription_airports sa ON sa.airport_id=a.id
+           JOIN subcriptions s ON s.id=sa.subcription_id
+           WHERE a.name IN (?, ?) AND s.name=?
+             AND s.deleted_at IS NULL ORDER BY n.id""",
+        (*SOURCES, PREFIX + "inventory"),
+    ).fetchall()
     result = {row["link_name"]: dict(row) for row in records}
     if len(result) != len(records):
         raise RuntimeError("Native inventory contains colliding original names")
-    if {row["source"] for row in records} != set(SOURCES):
+    if not allow_empty_source and {row["source"] for row in records} != set(SOURCES):
         raise RuntimeError("Native inventory is missing nodes from an enabled source")
     return result
+
+
+def snapshot(*, allow_empty_source=False):
+    return read_native("inventory", partial(inventory_rows, allow_empty_source=allow_empty_source))
 
 
 def native_inventory(members):
     return {(name, row["id"], row["link"], row["content_hash"]) for name, row in members.items()}
 
 
-def original_proxies(members):
+def original_proxies(members, *, degraded=None, retain=()):
     originals = {}
     for source in sorted({node["source"] for node in members.values()}):
         source_members = {name: node for name, node in members.items() if node["source"] == source}
-        with closing(sqlite3.connect(DB.as_uri() + "?mode=ro", uri=True, timeout=10)) as db:
-            settings = db.execute(
-                """SELECT url, user_agent, request_headers, download_with_proxy, proxy_link,
-                          skip_tls_verify, last_run_time FROM airports WHERE name=?""",
-                (source,),
-            ).fetchone()
+        settings = read_native("source-settings", lambda db: db.execute(
+            """SELECT url, user_agent, request_headers, download_with_proxy, proxy_link,
+                      skip_tls_verify, last_run_time FROM airports WHERE name=?""",
+            (source,),
+        ).fetchone())
         if settings is None:
             raise RuntimeError(f"Cannot verify original proxy fields for {source}")
+        settings = tuple(settings)
         nodes = sorted(native_inventory(source_members))
 
         def revision(value):
@@ -204,15 +242,23 @@ def original_proxies(members):
         url, user_agent, custom_headers, via_proxy, proxy_link, skip_tls_verify, _ = settings
         if skip_tls_verify or (via_proxy and not proxy_link):
             raise RuntimeError(f"Cannot verify original proxy fields for {source}")
+        if source in retain:
+            if not matches or cache.get("input_revision") != input_id:
+                raise NativeUnlockPending("Missing matching original fields for retained source")
+            originals.update(cached)
+            continue
         if not matches or cache.get("revision") != cache_id:
             try:
                 with (source_tunnel(proxy_link) if via_proxy else nullcontext()) as port:
                     data = download_source(url, user_agent, custom_headers, port)
             except (OSError, http.client.HTTPException):
                 # The old publisher attested the same complete native node identity, without source settings.
-                legacy = "input_revision" not in cache and cache.get("revision") == revision(nodes)
+                legacy = (degraded is None and "input_revision" not in cache
+                          and cache.get("revision") == revision(nodes))
                 if matches and (cache.get("input_revision") == input_id or legacy):
                     LOGGER.warning("Original source unavailable; using verified unchanged cached fields: %s", source)
+                    if degraded is not None:
+                        degraded.append(source)
                     originals.update(cached)
                     continue
                 raise RuntimeError(f"Cannot verify original proxy fields for {source}") from None
@@ -233,14 +279,13 @@ def original_proxies(members):
     return originals
 
 
-def read_subscription(name, template_name, airports, script_id=None, private=False, guarded=False):
+def read_subscription(name, template_name, airports, script_id=None, private=False, guarded=False, *,
+                      phase="binding"):
     def require(condition, field):
         if not condition:
             raise RuntimeError(f"Unexpected native {field} for {name}")
 
-    with closing(sqlite3.connect(DB.as_uri() + "?mode=ro", uri=True, timeout=10)) as db:
-        db.row_factory = sqlite3.Row
-        db.execute("BEGIN")
+    def read(db):
         rows = db.execute(
             "SELECT * FROM subcriptions WHERE name=? AND deleted_at IS NULL", (name,)
         ).fetchall()
@@ -287,6 +332,7 @@ def read_subscription(name, template_name, airports, script_id=None, private=Fal
                 and shares[0]["expire_at"] is None, "enabled long-term share")
         return {"subscription_id": row["id"], "share_id": shares[0]["id"], "script_id": script_id,
                 "url": f"/c/?{urlencode({'token': shares[0]['token'], 'client': 'mihomo'})}"}
+    return read_native(phase, read)
 
 
 def template(key, name, content, exists=False):
@@ -316,7 +362,7 @@ def ensure_script(key):
 
 
 def native_time(stamp):
-    if not stamp:
+    if not isinstance(stamp, str) or not stamp:
         return None
     try:
         time = datetime.fromisoformat(stamp)
@@ -397,18 +443,15 @@ class NativeUnlockPending(RuntimeError):
     pass
 
 
-def native_unlock_batch(job, now, after=None):
+def native_unlock_batch(db, job, now, after=None):
     """Read the upstream's completed scheduled task, not a wall-clock guess."""
     if not job:
         raise RuntimeError("Guarded publication requires native_unlock_job")
-    with closing(sqlite3.connect(DB.as_uri() + "?mode=ro", uri=True, timeout=10)) as db:
-        db.execute("BEGIN")
-        row = db.execute(
-            """SELECT id,status,started_at,completed_at,result FROM tasks
-               WHERE type='speed_test' AND trigger='scheduled' AND name=?
-               ORDER BY created_at DESC,id DESC LIMIT 1""", (job,),
-        ).fetchone()
-        refreshes = db.execute("SELECT last_run_time FROM airports WHERE name IN (?,?)", SOURCES).fetchall()
+    row = db.execute(
+        """SELECT id,status,started_at,completed_at,result FROM tasks
+           WHERE type='speed_test' AND trigger='scheduled' AND name=?
+           ORDER BY created_at DESC,id DESC LIMIT 1""", (job,),
+    ).fetchone()
     if row is None or row[1] != "completed":
         raise NativeUnlockPending("Waiting for completed native unlock census")
     task, _, start, end, result = row
@@ -417,15 +460,83 @@ def native_unlock_batch(job, now, after=None):
         summary = json.loads(result or "{}")
     except json.JSONDecodeError:
         summary = {}
-    if (not start or not end or not now - timedelta(hours=7) <= start <= end <= now
+    if (not start or not end or not now - NATIVE_MAX_AGE <= start <= end <= now
             or (after is not None and start < after)
             or not isinstance(summary, dict) or summary.get("unlockEnabled") is not True
             or not isinstance(summary.get("unlockProviders"), list)
-            or not set(AI_SERVICE.values()) <= set(summary["unlockProviders"])
-            or len(refreshes) != len(SOURCES)
-            or any((stamp := native_time(row[0])) is None or stamp > start for row in refreshes)):
-        raise NativeUnlockPending("Waiting for a current full unlock census after both source refreshes")
-    return task, start.replace(microsecond=0), end
+            or not all(service in summary["unlockProviders"] for service in AI_SERVICE.values())):
+        raise NativeUnlockPending("Waiting for a current full unlock census")
+    return task, start, end
+
+
+def guarded_inputs(job, phase, *, after=None):
+    now = datetime.now(UTC)
+    path = HOME / "guarded-release.json"
+    previous = json.loads(path.read_bytes()).get("sources", {}) if path.is_file() else {}
+
+    def read(db):
+        members = inventory_rows(db, allow_empty_source=True)
+        batch = native_unlock_batch(db, job, now, after)
+        _, start, _ = batch
+        local = start.astimezone(timezone(timedelta(hours=8)))
+        cycle = local.replace(hour=local.hour // 6 * 6, minute=0, second=0, microsecond=0)
+        global_settings = [tuple(row) for row in db.execute(
+            """SELECT key,value FROM system_settings WHERE key IN (
+                   'global_node_name_whitelist','global_node_name_blacklist',
+                   'global_protocol_whitelist','global_protocol_blacklist',
+                   'global_node_name_preprocess','cross_airport_dedup_enabled') ORDER BY key"""
+        )]
+        sources, degraded, attempts = {}, [], []
+        for source in SOURCES:
+            airports = db.execute(
+                f"SELECT id, success_count, last_run_time, {SOURCE_SETTINGS} "
+                "FROM airports WHERE name=? AND enabled=1", (source,)
+            ).fetchall()
+            if len(airports) != 1:
+                raise RuntimeError("Expected exactly one enabled native source")
+            airport, expected, stamp, *settings = airports[0]
+            current = {name: row for name, row in members.items() if row["source"] == source}
+            actual = {row[0] for row in db.execute("SELECT id FROM nodes WHERE source_id=?", (airport,))}
+            if len(actual) != expected or actual != {row["id"] for row in current.values()}:
+                raise NativeUnlockPending("Native source committed count and inventory disagree")
+            committed = native_time(stamp)
+            if committed is None or not now - NATIVE_MAX_AGE <= committed <= start:
+                raise NativeUnlockPending("Waiting for current source commits before the unlock census")
+
+            latest = db.execute(
+                """SELECT id,status,started_at,completed_at,message FROM tasks
+                   WHERE type='sub_update' AND name=? ORDER BY created_at DESC,id DESC LIMIT 1""",
+                (source,),
+            ).fetchone()
+            if latest is None or latest["status"] not in ("completed", "error", "failed", "cancelled"):
+                raise NativeUnlockPending("Waiting for source update terminal evidence")
+            message = latest["message"] if isinstance(latest["message"], str) else ""
+            began, ended = native_time(latest["started_at"]), native_time(latest["completed_at"])
+            complete = (latest["status"] == "completed" and SOURCE_COMPLETE.fullmatch(message)
+                        and began is not None and ended is not None and began <= committed <= ended <= start)
+            incomplete = (latest["status"] == "completed" and message.endswith(SOURCE_INCOMPLETE)
+                          and began is not None and ended is not None and began <= committed <= ended <= start)
+            failed = latest["status"] in ("error", "failed", "cancelled")
+            fingerprint = snapshot_stamp([airport, settings, global_settings, sorted(native_inventory(current))])
+            if complete and committed >= cycle:
+                sources[source] = {"input": fingerprint, "at": committed.isoformat(), "task": latest["id"]}
+            else:
+                receipt = previous.get(source) or {}
+                verified = native_time(receipt.get("at"))
+                if (not (complete or incomplete or failed) or receipt.get("input") != fingerprint
+                        or verified is None or not now - NATIVE_MAX_AGE <= verified <= committed
+                        or (complete and latest["id"] != receipt.get("task"))
+                        or (failed and verified != committed)
+                        or (not complete and (began is None or ended is None or not verified <= began <= ended <= start))):
+                    raise NativeUnlockPending("Native source completeness is not verified")
+                sources[source] = receipt
+                degraded.append(source)
+            attempts.append([source, fingerprint, stamp, tuple(latest)])
+        # Include the latest attempts/commits, even if using previously verified input.
+        revision = snapshot_stamp([attempts, sources, degraded, [str(item) for item in batch]])
+        return members, (batch[0], start.replace(microsecond=0), batch[2]), sources, degraded, revision
+
+    return read_native(phase, read)
 
 
 def native_ai_observations(proxies, aliases, members, now, *, batch=None, exits=None):
@@ -1139,7 +1250,7 @@ def main():
 
 
 def enabled_airports():
-    with closing(sqlite3.connect(DB.as_uri() + "?mode=ro", uri=True, timeout=10)) as db:
+    def read(db):
         airports = []
         for source in SOURCES:
             rows = db.execute("SELECT id FROM airports WHERE name=? AND enabled=1", (source,)).fetchall()
@@ -1147,6 +1258,7 @@ def enabled_airports():
                 raise RuntimeError(f"Expected exactly one enabled source: {source}")
             airports.append(rows[0][0])
         return airports
+    return read_native("enabled-sources", read)
 
 
 def known_legacy_script(script):
@@ -1181,21 +1293,28 @@ def register_guarded_bindings(origin, key):
     write_state(HOME / "guarded-bindings.json", roots)
 
 
-def prepare_inventory(airports):
+def prepare_inventory(airports, *, source_fields_degraded=None, retained_sources=(), field_digests=None):
     raw_name = PREFIX + "inventory"
     raw_template = raw_name + ".yaml"
     raw_share = read_subscription(raw_name, raw_template, airports, private=True)
     if not raw_share or not template_path(raw_template).is_file():
         raise RuntimeError("Existing restricted native inventory is required")
-    members = snapshot()
+    def read_inventory():
+        return snapshot() if source_fields_degraded is None else snapshot(allow_empty_source=True)
+
+    members = read_inventory()
     inventory = yaml.safe_load(request(API + raw_share["url"]))["proxies"] or []
-    refreshed = snapshot()
+    refreshed = read_inventory()
     if native_inventory(members) != native_inventory(refreshed):
         raise RuntimeError("Source changed during native inventory read")
     registry_path = HOME / "numbering.json"
     registry = json.loads(registry_path.read_bytes()) if registry_path.exists() else {"D": {}, "L": {}}
-    originals = original_proxies(refreshed)
-    if native_inventory(refreshed) != native_inventory(snapshot()):
+    originals = original_proxies(refreshed, degraded=source_fields_degraded, retain=retained_sources)
+    if field_digests is not None:
+        for source in SOURCES:
+            field_digests[source] = snapshot_stamp({name: originals[name] for name, row in refreshed.items()
+                                                    if row["source"] == source})
+    if native_inventory(refreshed) != native_inventory(read_inventory()):
         raise RuntimeError("Source changed during original proxy field verification")
     return managed_proxies(inventory, refreshed, originals, registry), registry, native_inventory(refreshed)
 
@@ -1225,8 +1344,27 @@ def preview(args, *, native_after=None):
 def build_preview(args, *, native_after=None):
     if args.probes is None:
         raise RuntimeError("Guarded preview requires private probe configuration")
-    batch_receipt = native_unlock_batch(args.native_unlock_job, datetime.now(UTC), native_after)
-    (proxies, _, _, aliases), registry, source_state = prepare_inventory(enabled_airports())
+    initial, batch_receipt, sources, degraded, source_revision = guarded_inputs(
+        args.native_unlock_job, "preview-sources", after=native_after)
+    field_fallbacks, field_digests = [], {}
+    (proxies, _, _, aliases), registry, source_state = prepare_inventory(
+        enabled_airports(), source_fields_degraded=field_fallbacks, retained_sources=degraded,
+        field_digests=field_digests)
+    if native_inventory(initial) != source_state:
+        raise NativeUnlockPending("Native source inputs changed before observation")
+    release = HOME / "guarded-release.json"
+    previous_release = json.loads(release.read_bytes()) if release.exists() else {}
+    verified_sources = dict(sources)
+    fallbacks = sorted(set(degraded) | set(field_fallbacks))
+    for source in fallbacks:
+        prior = previous_release.get("sources", {}).get(source, {})
+        at = native_time(prior.get("at"))
+        now = datetime.now(UTC)
+        if (at is None or not now - NATIVE_MAX_AGE <= at <= now
+                or prior.get("input") != sources[source]["input"]
+                or previous_release.get("source_fields", {}).get(source) != field_digests[source]):
+            raise NativeUnlockPending("Cached source fields lack current matching verified input")
+        verified_sources[source] = prior
     path = HOME / "guarded-observations.json"
     previous = json.loads(path.read_bytes()) if path.exists() else {}
     # Exit results never carry into a later round; adding reflectors does not reset throughput rotation.
@@ -1238,14 +1376,11 @@ def build_preview(args, *, native_after=None):
     if previous.get("probe_settings") != stamp:
         previous = {}
     round_record = collect_round(proxies, args.probes, previous)
-    members = snapshot()
-    if native_inventory(members) != source_state:
-        raise RuntimeError("Source changed during guarded observation; candidate not replaced")
-    if native_unlock_batch(args.native_unlock_job, datetime.now(UTC), native_after) != batch_receipt:
-        raise NativeUnlockPending("Native unlock census changed during observation")
+    members, _, _, _, refreshed = guarded_inputs(args.native_unlock_job, "observed-sources", after=native_after)
+    if refreshed != source_revision:
+        raise NativeUnlockPending("Native source or unlock evidence changed during observation")
     round_record["probe_settings"] = stamp
-    release = HOME / "guarded-release.json"
-    incumbents = json.loads(release.read_bytes()).get("ai_incumbents", {}) if release.exists() else {}
+    incumbents = previous_release.get("ai_incumbents", {})
     with TemporaryDirectory(dir=SPOOL, prefix="run-") as temporary:
         staging = Path(temporary)
         bundle, batch = rule_snapshot(staging)
@@ -1268,6 +1403,8 @@ def build_preview(args, *, native_after=None):
         "batch": batch, "round": round_record["round"], "outage": round_record["outage"],
         "entry_ipv4_policy": 1,
         "native_unlock_task": batch_receipt[0],
+        "sources": sources, "source_revision": source_revision,
+        "degraded_sources": fallbacks, "verified_sources": verified_sources, "source_fields": field_digests,
         "inventory": snapshot_stamp(sorted(source_state)), "registry": registry,
         "templates": {kind: raw for kind, (raw, _) in configs.items()},
         "snapshots": snapshots,
@@ -1358,8 +1495,8 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
     if not script_id:
         raise RuntimeError("Native managed script ID is missing")
 
-    def roots():
-        shares = {kind: read_subscription(PREFIX + kind, target, airports, script_id, guarded=True)
+    def roots(phase="release-bindings"):
+        shares = {kind: read_subscription(PREFIX + kind, target, airports, script_id, guarded=True, phase=phase)
                   for kind, target in targets.items()}
         if not all(shares.values()):
             raise RuntimeError("Existing protected native shares are required")
@@ -1428,13 +1565,24 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
     if set(snapshots) != {raw["x-home-snapshot"] for raw in candidate["templates"].values()}:
         raise RuntimeError("Guarded preview has unrelated snapshot payloads")
 
-    def verify_inventory():
-        if snapshot_stamp(sorted(native_inventory(snapshot()))) != candidate["inventory"]:
+    def verify_inventory(phase):
+        if not candidate.get("source_revision"):
+            raise RuntimeError("Native inventory changed or lacks source evidence; refresh the guarded candidate")
+        members, _, sources, _, source_revision = guarded_inputs(args.native_unlock_job, phase)
+        if snapshot_stamp(sorted(native_inventory(members))) != candidate["inventory"]:
             raise RuntimeError("Native node inventory changed after guarded preview")
-        task = candidate.get("native_unlock_task")
-        if task is not None and not recover and native_unlock_batch(
-                args.native_unlock_job, datetime.now(UTC))[0] != task:
-            raise NativeUnlockPending("Native unlock census changed after guarded preview")
+        if source_revision != candidate["source_revision"] or sources != candidate["sources"]:
+            raise NativeUnlockPending("Native source or unlock evidence changed after guarded preview")
+        if candidate["degraded_sources"]:
+            previous = json.loads((HOME / "guarded-release.json").read_bytes())
+            now = datetime.now(UTC)
+            for source in candidate["degraded_sources"]:
+                prior = previous.get("sources", {}).get(source, {})
+                at = native_time(prior.get("at"))
+                if (at is None or not now - NATIVE_MAX_AGE <= at <= now
+                        or prior != candidate["verified_sources"][source]
+                        or previous.get("source_fields", {}).get(source) != candidate["source_fields"][source]):
+                    raise NativeUnlockPending("Cached source field evidence expired before publication")
 
     def preflight(staging):
         _, batch = rule_snapshot(staging)
@@ -1462,7 +1610,7 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
         pending.pop("in_flight")
         write_state(journal, pending)
 
-    verify_inventory()
+    verify_inventory("preflight-sources")
     with TemporaryDirectory(dir=SPOOL, prefix="run-") as temp:
         staging = Path(temp)
         preflight(staging)
@@ -1479,7 +1627,7 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
                     raise RuntimeError("Concurrent native template edit during guarded publication")
                 apply_step(kind, partial(template, key, target, desired, exists=True),
                            partial(template_matches, target, desired))
-        verify_inventory()
+        verify_inventory("pre-script-sources")
         script_actual = managed_script(key)
         if script_actual != (script_id, script):
             if script_actual != (script_id, initial_script):
@@ -1490,8 +1638,8 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
             profile = guarded_readback(args.verify_origin, shares[kind]["url"], raw,
                                        snapshots[raw["x-home-snapshot"]])
             check_core(staging, kind, "guarded-native", profile)
-        verify_inventory()
-        if (roots() != shares or managed_script(key) != (script_id, script) or any(
+        verify_inventory("confirm-sources")
+        if (roots("confirm-bindings") != shares or managed_script(key) != (script_id, script) or any(
                 not template_matches(target, dump_profile(candidate["templates"][kind]))
                 for kind, target in targets.items())):
             raise RuntimeError("Guarded native state drifted during readback")
@@ -1504,12 +1652,16 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
                       and group["proxies"][0] in paths}
         write_state(HOME / "guarded-release.json", {"round": candidate["round"], "batch": candidate["batch"],
                                                      "native_unlock_task": candidate.get("native_unlock_task"),
+                                                     "sources": candidate["verified_sources"],
+                                                     "source_fields": candidate["source_fields"],
+                                                     "degraded_sources": candidate["degraded_sources"],
                                                      "ai_incumbents": incumbents,
                                                    "script": script_digest})
         (HOME / "guarded-bindings.json").unlink(missing_ok=True)
         journal.unlink()
         sync_directory(journal.parent)
-    print("verified guarded native publication", candidate["batch"])
+    print("degraded" if candidate["degraded_sources"] or candidate.get("outage") else "verified",
+          "guarded native publication", candidate["batch"])
 
 
 def digest_text(text):

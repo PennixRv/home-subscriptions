@@ -181,22 +181,102 @@ class ProfileTest(unittest.TestCase):
               closing(sqlite3.connect(publisher.DB)) as db):
             db.executescript("""
                 CREATE TABLE tasks(id, name, type, trigger, status, started_at, completed_at, created_at, result);
-                CREATE TABLE airports(name, last_run_time);
             """)
             result = json.dumps({"unlockEnabled": True, "unlockProviders": list(publisher.AI_SERVICE.values())})
             db.execute("INSERT INTO tasks VALUES(?,?,?,?,?,?,?,?,?)",
                        ("r1", "job", "speed_test", "scheduled", "completed", start.isoformat(),
                         end.isoformat(), start.isoformat(), result))
-            db.executemany("INSERT INTO airports VALUES(?,?)",
-                           [(n, (start - timedelta(minutes=1)).isoformat()) for n in publisher.SOURCES])
             db.commit()
-            self.assertEqual(publisher.native_unlock_batch("job", now, start), ("r1", start, end))
+            self.assertEqual(publisher.native_unlock_batch(db, "job", now, start), ("r1", start, end))
             with self.assertRaises(publisher.NativeUnlockPending):
-                publisher.native_unlock_batch("job", now, end)
-            db.execute("UPDATE airports SET last_run_time=?", (end.isoformat(),))
+                publisher.native_unlock_batch(db, "job", now, end)
+            db.execute("UPDATE tasks SET status='running'")
             db.commit()
             with self.assertRaises(publisher.NativeUnlockPending):
-                publisher.native_unlock_batch("job", now)
+                publisher.native_unlock_batch(db, "job", now)
+
+    def test_source_receipts_distinguish_withdrawal_shrinkage_and_unchanged_fallback(self):
+        now = datetime(2026, 1, 1, 5, 10, tzinfo=UTC)
+        source_at, unlock_at = now - timedelta(minutes=55), now - timedelta(minutes=15)
+        complete = "订阅更新完成 (新增: 0, 更新: 0, 已存在或跳过: 1, 删除: 0)"
+        sources = ("dasho", "liangxin")
+
+        class FixedTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now.astimezone(tz)
+
+        with TemporaryDirectory() as temporary, patch.multiple(
+            publisher, DB=Path(temporary) / "test.db", HOME=Path(temporary), SOURCES=sources, datetime=FixedTime,
+        ), closing(sqlite3.connect(publisher.DB)) as db:
+            db.executescript(f"""
+                CREATE TABLE tasks(id, name, type, trigger, status, started_at, completed_at, created_at,
+                                   result, message);
+                CREATE TABLE airports(id, name, enabled, success_count, last_run_time, {publisher.SOURCE_SETTINGS});
+                CREATE TABLE nodes(id,source_id,link,link_name,link_country,delay_status,latency_check_at,
+                       speed,speed_status,speed_check_at,unlock_summary,unlock_check_at,landing_ip,content_hash);
+                CREATE TABLE subcription_airports(airport_id,subcription_id);
+                CREATE TABLE subcriptions(id,name,deleted_at);
+                CREATE TABLE system_settings(key,value);
+                INSERT INTO subcriptions VALUES(1,'inventory',NULL);
+                INSERT INTO subcription_airports VALUES(1,1),(2,1);
+                INSERT INTO nodes(id,source_id,link,link_name,content_hash) VALUES
+                    (1,1,'a','one','ha'),(2,1,'b','two','hb'),(3,2,'c','three','hc');
+            """)
+
+            def task(key, name, kind, status, at, *, result=None, message=None):
+                db.execute("INSERT INTO tasks VALUES(?,?,?,?,?,?,?,?,?,?)",
+                           (key, name, kind, "scheduled", status, (at - timedelta(seconds=1)).isoformat(),
+                            (at + timedelta(seconds=1)).isoformat(), at.isoformat(), result, message))
+
+            result = json.dumps({"unlockEnabled": True, "unlockProviders": list(publisher.AI_SERVICE.values())})
+            task("r1", "job", "speed_test", "completed", unlock_at, result=result)
+            for index, name in enumerate(sources, 1):
+                db.execute("INSERT INTO airports(id,name,enabled,success_count,last_run_time) VALUES(?,?,1,?,?)",
+                           (index, name, 2 if index == 1 else 1, source_at.isoformat()))
+                task(f"source-{index}", name, "sub_update", "completed", source_at, message=complete)
+            db.commit()
+
+            def inputs():
+                return publisher.guarded_inputs("job", "fixture")
+
+            initial, _, proof, degraded, revision = inputs()
+            self.assertEqual(set(initial), {"one", "two", "three"})
+            self.assertEqual(degraded, [])
+            release = publisher.HOME / "guarded-release.json"
+            release.write_text(json.dumps({"sources": proof}))
+            db.execute("DELETE FROM nodes WHERE id=2")
+            db.commit()
+            with self.assertRaisesRegex(publisher.NativeUnlockPending, "count and inventory disagree"):
+                inputs()
+            withdrew_at = source_at + timedelta(minutes=2)
+            task("withdrawal", sources[0], "sub_update", "completed", withdrew_at, message=complete)
+            db.execute("UPDATE airports SET success_count=1,last_run_time=? WHERE id=1", (withdrew_at.isoformat(),))
+            db.commit()
+            shrunk, _, settled, degraded, _ = inputs()
+            self.assertEqual(set(shrunk), {"one", "three"})
+            self.assertEqual(degraded, [])
+            self.assertNotEqual(settled[sources[0]]["input"], proof[sources[0]]["input"])
+            release.write_text(json.dumps({"sources": settled}))
+            failure_at = source_at + timedelta(minutes=5)
+            task("failure", sources[0], "sub_update", "error", failure_at, message="fixture")
+            db.commit()
+            _, _, retained, degraded, changed = inputs()
+            self.assertEqual(degraded, [sources[0]])
+            self.assertEqual(retained, settled)
+            self.assertNotEqual(changed, revision)
+            db.execute("UPDATE airports SET url='changed' WHERE id=1")
+            db.commit()
+            with self.assertRaisesRegex(publisher.NativeUnlockPending, "completeness is not verified"):
+                inputs()
+            db.execute("UPDATE airports SET url=NULL,last_run_time=? WHERE id=1", (failure_at.isoformat(),))
+            db.execute("UPDATE tasks SET status='completed',message=? WHERE id='failure'",
+                       (complete[:-1] + publisher.SOURCE_INCOMPLETE,))
+            db.commit()
+            self.assertEqual(inputs()[3], [sources[0]])
+            release.unlink()
+            with self.assertRaisesRegex(publisher.NativeUnlockPending, "completeness is not verified"):
+                inputs()
 
     def test_native_batch_cannot_qualify_an_old_result_or_a_different_exit(self):
         now = datetime(2026, 1, 1, 13, tzinfo=UTC)
@@ -816,6 +896,8 @@ class ReleaseTest(unittest.TestCase):
         guarded = guarded_pair(rule_bundle(), [NODE, OTHER], state,
                                          "home.test", "https://geo.home.test", 1000)
         fresh = {"batch": "rules", "round": 2, "inventory": fresh_input, "registry": {}, "entry_ipv4_policy": 1,
+                 "source_revision": "receipt", "sources": {}, "verified_sources": {},
+                 "degraded_sources": [], "source_fields": {},
                  "templates": {kind: raw for kind, (raw, _) in guarded.items()},
                  "snapshots": {raw["x-home-snapshot"]: wire for raw, wire in guarded.values()}}
         old = deepcopy(fresh)
@@ -836,20 +918,52 @@ class ReleaseTest(unittest.TestCase):
             self.assertEqual(endpoint, "script/update")
             script = body["content"]
 
-        with patch.multiple(publisher, SPOOL=self.stage.parent, enabled_airports=lambda: [1, 2],
+        locked = 2
+        attempts = []
+        database = self.home / "lock-fixture.db"
+        database.touch()
+
+        def inputs(job, phase):
+            def read(db):
+                nonlocal locked
+                attempts.append(phase)
+                if phase == "confirm-sources" and locked:
+                    locked -= 1
+                    failure = sqlite3.OperationalError("fixture secret")
+                    failure.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                    failure.sqlite_errorname = "SQLITE_BUSY"
+                    raise failure
+                return members, None, {}, [], "receipt"
+            return publisher.read_native(phase, read)
+
+        with patch.multiple(publisher, SPOOL=self.stage.parent, DB=database, enabled_airports=lambda: [1, 2],
                             read_subscription=lambda name, target, *a, **kw: self.shares[name],
                             managed_script=lambda key: (1, script), api=update, template=self.write,
                             guarded_readback=lambda *args: b"fixture", rule_snapshot=lambda staging: ({}, "rules"),
-                            snapshot=lambda: members), patch.object(publisher, "build_preview", return_value=fresh) as build:
-            opts = SimpleNamespace(verify_origin="https://fixture.test")
+                            guarded_inputs=inputs), patch.object(publisher, "build_preview", return_value=fresh) as build:
+            opts = SimpleNamespace(verify_origin="https://fixture.test", native_unlock_job="job")
             with self.assertRaisesRegex(RuntimeError, "Unconfirmed native write"):
                 publisher.run_guarded(opts, "key", recover=True, refresh=True)
             build.assert_not_called()
             with self.assertRaisesRegex(RuntimeError, "inventory changed"):
                 publisher.run_guarded(opts, "key", recover=True, settled_digest=self.pending_digest())
             self.assertEqual(self.writes, [])
-            publisher.run_guarded(opts, "key", recover=True, settled_digest=self.pending_digest(), refresh=True)
+            with (self.assertLogs("publisher", level="INFO") as events,
+                  self.assertRaisesRegex(RuntimeError, "stopped at confirm-sources")):
+                publisher.run_guarded(opts, "key", recover=True, settled_digest=self.pending_digest(), refresh=True)
             build.assert_called_once_with(opts)
+            self.assertIn("code=5 type=SQLITE_BUSY result=stopped", events.output[-1])
+            self.assertNotIn("fixture secret", "\n".join(events.output))
+            self.assertEqual(attempts.count("confirm-sources"), 2)
+            self.assertEqual(json.loads(self.journal.read_bytes())["candidate"]["round"], 2)
+            self.assertNotIn("in_flight", json.loads(self.journal.read_bytes()))
+            self.assertFalse((self.home / "guarded-release.json").exists())
+            locked = 1
+            attempts.clear()
+            with self.assertLogs("publisher", level="INFO") as events:
+                publisher.run_guarded(opts, "key", recover=True)
+            self.assertEqual(attempts.count("confirm-sources"), 2)
+            self.assertIn("result=recovered", events.output[-1])
         self.assertEqual(self.writes, list(self.targets.values()))
         self.assertEqual(script, publisher.guarded_script(fresh["snapshots"]))
         self.assertEqual(json.loads((self.home / "guarded-release.json").read_bytes())["round"], 2)

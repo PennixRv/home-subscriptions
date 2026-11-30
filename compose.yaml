@@ -2,7 +2,7 @@ name: sublink-pro
 
 services:
   sublinkpro:
-    image: zerodeng/sublink-pro:v1.3.0@sha256:1f00a4d04500f4d9dc3f6441b890f89d76a48623b5ac14a386ed5306a9093f3d
+    image: zerodeng/sublink-pro:v1.3.1@sha256:11c96d70cc0bdcb74ba4c212a36b91b8031473c1409f7f414384b045fca4d00c
     restart: unless-stopped
     ports:
       - "${SUBLINK_BIND_ADDRESS:-127.0.0.1}:${SUBLINK_PORT:-18085}:8000"
