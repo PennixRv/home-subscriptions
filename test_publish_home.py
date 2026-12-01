@@ -150,7 +150,104 @@ class ProfileTest(unittest.TestCase):
         self.assertIn(nodes[-1]["name"], preferred["proxies"])
         self.assertEqual(preferred["url"], state["health_urls"][1])
         telegram = group(config, publisher.TELEGRAM_GROUP)
-        self.assertEqual(telegram["proxies"][:-1], [n["name"] for n in [*nodes[:4], nodes[-1]]])
+        self.assertEqual(telegram["proxies"][2:-1], [n["name"] for n in [*nodes[:4], nodes[-1]]])
+
+    def test_nested_failover_reuses_common_proven_endpoint_without_changing_candidates(self):
+        now = 6 * HOUR
+        primary, backup = "https://primary.test/check", "https://backup.test/check"
+        nodes = [NODE | {"name": f"{'D' if i < 12 else 'L'}|US|{i}", "port": 410 + i} for i in range(21)]
+        identities = [row[1] for row in explicit_paths(nodes).values()]
+        state = {"outage": False, "round": now, "speed": {}, "health_urls": [primary, backup],
+                 "client_health_controls": [primary, backup],
+                 "records": [asdict(Observation(i, "health", now, now, "success")) for i in identities],
+                 "latencies": {identity: 0.1 * (i + 1) for i, identity in enumerate(identities[:-1])},
+                 "backup_latencies": {identities[-1]: 0.2},
+                 "health_endpoints": {i: {"observed_at": now,
+                                           "states": {primary: "success", backup: "success"},
+                                           "client_ready": [backup]}
+                                      for i in identities}}
+        state["health_endpoints"][identities[-1]]["states"][primary] = "failed"
+        for control, state_changes in (
+            ([primary, backup], ("success", now)),
+            ([primary, backup], ("failed", now)),
+            ([primary, backup], ("unknown", now)),
+            ([primary, backup], ("success", now - 1)),
+            ([primary], ("success", now)),
+        ):
+            with self.subTest(control=control, state_changes=state_changes):
+                state["client_health_controls"] = control
+                state["health_endpoints"][identities[0]]["client_ready"] = (
+                    [backup] if state_changes[0] == "success" else [])
+                state["health_endpoints"][identities[0]]["observed_at"] = state_changes[1]
+                profiles = guarded_pair(rule_bundle(), nodes, state, "home.test", "https://geo.home.test", now)
+                for raw, wire in profiles.values():
+                    config = publisher.guarded_at(raw, wire, now)
+                    self.assertEqual(len(config["proxies"]), 21)
+                    covered = backup in control and state_changes == ("success", now)
+                    self.assertEqual(group(config, publisher.DEFAULT)["url"], backup if covered else primary)
+                    self.assertEqual(group(config, publisher.BASE)["url"],
+                                     backup if covered else primary)
+                    self.assertEqual(len(group(config, publisher.PREFERRED)["proxies"]), 20)
+
+    def test_disjoint_recovery_preserves_three_profiles_and_expires_special_members(self):
+        now, speed_at = 68 * HOUR, 20 * HOUR + 1
+        p, b = "https://primary.test/check", "https://backup.test/check"
+        nodes = [NODE | {"name": "A"}, OTHER | {"name": "B"}, OTHER | {"name": "C", "port": 444}]
+        a, alt, c = [row[1] for row in explicit_paths(nodes).values()]
+        bundle = rule_bundle()
+        bundle["rules"].insert(-1, f"DOMAIN,download.test,{publisher.DOWNLOAD_GROUP}")
+        state = {"outage": False, "round": now, "health_urls": [p, b], "client_health_controls": [p, b],
+                 "records": [asdict(Observation(i, "health", now, now, "success")) for i in (a, alt, c)],
+                 "health_endpoints": {i: {"observed_at": now, "client_ready": [url]}
+                                      for i, url in [(a, p), (alt, b), (c, b)]},
+                 "latencies": {a: 0.1}, "backup_latencies": {alt: 0.2},
+                 "speed": {a: {"observed_at": speed_at, "payload_bytes": 4_000_000,
+                               "duration": 1.0, "valid": True}}}
+        with patch.object(publisher, "ROOT_DNS", dict.fromkeys(publisher.DOWNLOAD_PROFILES, {})):
+            profiles = guarded_pair(bundle, nodes, state, "home.test", "https://geo.home.test", now)
+        self.assertEqual(set(profiles), set(publisher.DOWNLOAD_PROFILES))
+        for kind, (raw, wire) in profiles.items():
+            script = publisher.guarded_script({raw["x-home-snapshot"]: wire})
+            for stamp in (now, now + 1, now + 12 * HOUR):
+                config = publisher.guarded_at(raw, wire, stamp)
+                self.assertEqual(yaml.safe_load(js_render(raw, stamp, script)), config)
+                self.assertEqual(group(config, "🤖 Gemini")["proxies"], ["REJECT"])
+                home = group(config, publisher.DEFAULT)
+                self.assertEqual(home["interval"], 600 if kind == publisher.PHONE else 300)
+                if stamp == now + 12 * HOUR:
+                    self.assertEqual(config["proxies"], [])
+                    self.assertEqual(home["proxies"], ["REJECT"])
+                    continue
+                self.assertEqual(home["proxies"][2:], [publisher.PREFERRED, publisher.BASE])
+                self.assertEqual(group(config, home["proxies"][1])["proxies"], ["A", "B", "C"])
+                self.assertEqual(group(config, publisher.MANUAL)["proxies"], ["A", "B", "C"])
+                for name in (publisher.TELEGRAM_GROUP, publisher.DOWNLOAD_GROUP):
+                    special = group(config, name)
+                    scan = group(config, special["proxies"][1])
+                    self.assertEqual(scan["proxies"], ["A", publisher.DEFAULT] if stamp == now else [publisher.DEFAULT])
+
+    def test_same_qualified_ai_overflow_needs_common_stock_core_probe(self):
+        now = 6 * HOUR
+        target = "https://primary.test/check"
+        nodes = [NODE | {"name": f"D|US|{i}", "port": 410 + i} for i in range(6)]
+        identities = [row[1] for row in explicit_paths(nodes).values()]
+        state = {"outage": False, "round": now, "speed": {},
+                 "health_urls": [target, "https://backup.test/check"], "client_health_controls": [target],
+                 "records": [asdict(Observation(i, m, now, now, "success"))
+                             for i in identities for m in ("health", "claude")],
+                 "latencies": dict(zip(identities, [0.1, 0.2, 0.3, 0.4, 0.5, 0.6])),
+                 "health_endpoints": {i: {"observed_at": now, "client_ready": [target]} for i in identities}}
+        for covered, expected in ((False, 5), (True, 6)):
+            state["health_endpoints"][identities[-1]]["client_ready"] = [target] if covered else []
+            for raw, wire in guarded_pair(rule_bundle(), nodes, state, "home.test", "https://geo.home.test", now).values():
+                config = publisher.guarded_at(raw, wire, now)
+                group_ai = group(config, "🤖 Claude")
+                automatic = group(config, "🤖 Claude 自动")
+                self.assertEqual(len(group_ai["proxies"]), 7)
+                self.assertEqual(len(automatic["proxies"]), expected)
+                self.assertEqual(automatic["proxies"], [f"D|ZZ|{i}" for i in range(expected)])
+                expired = publisher.guarded_at(raw, wire, now + 12 * HOUR)
+                self.assertEqual(group(expired, "🤖 Claude")["proxies"], ["REJECT"])
 
     def test_all_profiles_enforce_ipv4_before_groups_and_bound_outage_grace(self):
         now = 20 * HOUR

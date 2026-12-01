@@ -1006,9 +1006,27 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, incu
     if targets:
         test["url"] = targets[0]
 
-    def health_check(members):
-        # Use one common target per runtime group so a backup-only candidate
-        # does not immediately fail the very endpoint that omitted its sample.
+    endpoint_evidence = observations.get("health_endpoints", {})
+    controlled = set(observations.get("client_health_controls", ()))
+    healthy_at = {url: set() for url in targets or () if url in controlled}
+    for name in fresh_nodes:
+        row = endpoint_evidence.get(identities[name], {})
+        at = row.get("observed_at", 0)
+        if current_round is None or not current_round <= at <= now < at + ENTRY_IPV4_HOURS * HOUR:
+            continue
+        for url, proven in healthy_at.items():
+            if url in row.get("client_ready", ()):
+                proven.add(name)
+
+    def common_target(members):
+        members = set(members)
+        return next((url for url, proven in healthy_at.items() if members and members <= proven), None)
+
+    family_target = common_target(ordinary)
+
+    def health_check(members, target=None):
+        if target is not None:
+            return test | {"url": target}
         return test | {"url": targets[1]} if targets and any(
             identities[name] in backup_latency for name in members) else test
 
@@ -1026,27 +1044,51 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, incu
                 auto_name = f"{name} 自动"
                 auto = ai_shortlist(members, identities, exits, latency, history, (incumbents or {}).get(auto_name),
                                     backup_latency)
+                ai_target = common_target(members)
+                if ai_target:
+                    auto.extend(node for node in members if node not in auto)
                 auto_groups.append({"name": auto_name, "type": "fallback", "hidden": True,
-                                    "proxies": auto, **health_check(auto), "lazy": True})
+                                    "proxies": auto, **health_check(auto, ai_target or common_target(auto)), "lazy": True})
                 service_deadlines[auto_name] = {node: members[node] for node in auto}
                 group["proxies"] = [auto_name, *members]
         elif name in {TELEGRAM_GROUP, DOWNLOAD_GROUP}:
             candidates = telegram if name == TELEGRAM_GROUP else selected_download
             service_deadlines[name] = {node: expiry for _, _, node, expiry, _ in candidates}
             group["type"] = "fallback"
-            group.update(health_check(service_deadlines[name]), lazy=True)
+            group.update(health_check(service_deadlines[name], family_target), lazy=True)
             group["proxies"] = [*service_deadlines[name], DEFAULT]
         elif name == PREFERRED:
             service_deadlines[name] = {node: fresh[node] for node in preferred}
-            group.update(health_check(preferred), tolerance=50)
+            group.update(health_check(preferred, family_target), tolerance=50)
         elif name == BASE:
             base = [node["name"] for node in nodes if node["name"] not in preferred]
             group["proxies"] = base or ["REJECT"]
-            group.update(health_check(base), tolerance=50, lazy=True)
+            group.update(health_check(base, family_target), tolerance=50, lazy=True)
         elif name == DEFAULT:
-            group.update(health_check(ordinary))
+            group.update(health_check(ordinary, family_target))
         elif name in FIXED_EXIT_GROUPS:
             group["proxies"] = [DEFAULT, *ordinary]
+    if targets and not family_target and ordinary:
+        recovery_pools = {DEFAULT: list(dict.fromkeys([*preferred, *ordinary]))}
+        recovery_pools.update({name: [*service_deadlines[name], DEFAULT]
+                               for name in (TELEGRAM_GROUP, DOWNLOAD_GROUP) if service_deadlines.get(name)})
+        for root in config["proxy-groups"]:
+            name = root["name"]
+            if name not in recovery_pools:
+                continue
+            original, recovery, primary_scan = (f"{name} · {label}" for label in ("常规", "备用复查", "主站复查"))
+            pool = recovery_pools[name]
+            auto_groups.extend([
+                {**root, "name": original, "hidden": True},
+                {**root, "name": recovery, "hidden": True, "url": targets[1], "proxies": [original, *pool]},
+                {**root, "name": primary_scan, "hidden": True, "url": targets[0], "proxies": pool},
+            ])
+            # If primary health has no answer, the first branch can still
+            # deliver via backup. Preserve original names for stored picks.
+            root.update(url=targets[0], proxies=[recovery, primary_scan, *root["proxies"]])
+            if name in service_deadlines:
+                for branch in (original, recovery, primary_scan):
+                    service_deadlines[branch] = service_deadlines[name]
     config["proxy-groups"].extend(auto_groups)
     if "round" in observations:
         ordinary, service_deadlines = display_labels(config, ordinary, service_deadlines, regions, operators or {})

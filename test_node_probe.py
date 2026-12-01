@@ -168,16 +168,37 @@ class ProbeTest(unittest.TestCase):
 
     def test_health_rate_limit_is_not_a_node_failure(self):
         with patch("node_probe.small_probe", return_value=(429, 0.5)):
-            self.assertEqual(health_probe(["https://health.test"], 3000, 3), ("unknown", None))
+            self.assertEqual(health_probe(["https://health.test"], 3000, 3),
+                             ("unknown", None, {"https://health.test": "unknown"}))
+
+    def test_health_confirms_transport_failure_on_both_targets_before_exclusion(self):
+        p, b = targets = ["https://primary.test", "https://backup.test"]
+        for retry, result in (
+            ([TimeoutError(), (204, 0.2), (204, 0.3), (204, 0.4)],
+             ("success", (b, 0.3), {p: "failed", b: "success"})),
+            ([TimeoutError(), (429, 0.2)], ("unknown", None, {p: "failed", b: "unknown"})),
+            ([TimeoutError(), TimeoutError()], ("failed", None, dict.fromkeys(targets, "failed"))),
+        ):
+            with self.subTest(result=result[0]), patch(
+                "node_probe.small_probe", side_effect=[TimeoutError(), TimeoutError(), *retry],
+            ) as probe:
+                self.assertEqual(health_probe(targets, 3000, 3), result)
+                self.assertEqual([call.args[0] for call in probe.call_args_list[:4]], [p, b, p, b])
+                self.assertEqual(probe.call_count, 2 + len(retry))
+        with patch("node_probe.small_probe", side_effect=TimeoutError) as probe:
+            self.assertEqual(health_probe([p], 3000, 3), ("failed", None, {p: "failed"}))
+            probe.assert_called_once_with(p, 3000, 3)
 
     def test_latency_uses_primary_median_and_records_backup_separately(self):
         targets = ["https://primary.test", "https://backup.test"]
         with patch("node_probe.small_probe", side_effect=[(204, 0.9), (204, 0.01), (204, 0.2), (204, 0.3)]) as run:
-            self.assertEqual(health_probe(targets, 3000, 3), ("success", (targets[0], 0.3)))
+            self.assertEqual(health_probe(targets, 3000, 3),
+                             ("success", (targets[0], 0.3), dict.fromkeys(targets, "success")))
             self.assertEqual([call.args[0] for call in run.call_args_list],
                              [targets[0], targets[1], targets[0], targets[0]])
         with patch("node_probe.small_probe", side_effect=[TimeoutError(), (204, 0.01), (204, 0.2), (204, 0.3)]):
-            self.assertEqual(health_probe(targets, 3000, 3), ("success", (targets[1], 0.2)))
+            self.assertEqual(health_probe(targets, 3000, 3),
+                             ("success", (targets[1], 0.2), {targets[0]: "failed", targets[1]: "success"}))
 
     def test_range_download_requires_the_pinned_total_size(self):
         payload = b"example"
@@ -211,12 +232,19 @@ class ProbeTest(unittest.TestCase):
     def test_round_with_failed_control_retains_success_but_not_false_node_failure(self):
         expected = lambda name, path, identity, settings, started: (
             [Observation(identity, "health", started, started, "success")], ("a", 0.1),
+            {"a": "success", "b": "failed"}, ["a"],
         )
         with (patch("node_probe.controlled_targets", side_effect=[["a", "b"], ["a"]]),
+              patch("node_probe.client_health_passes", side_effect=[True, True, False]),
               patch("node_probe.collect_node", side_effect=expected)):
-            result = collect_round([NODE], {"concurrency": 1, "health": ["a", "b"]}, {})
+            result = collect_round([NODE], {"concurrency": 1, "health": ["a", "b"], "timeout": 3}, {})
         self.assertTrue(result["outage"])
         self.assertEqual(result["records"][0]["result"], "success")
+        self.assertEqual(result["health_controls"], ["a"])
+        self.assertEqual(result["client_health_controls"], [])
+        self.assertEqual(next(iter(result["health_endpoints"].values())),
+                         {"observed_at": result["round"], "states": {"a": "success", "b": "unknown"},
+                          "client_ready": ["a"]})
         self.assertEqual(verified_ipv4_proxies([NODE], result["ipv4_verified"], result["census_completed"]), [NODE])
 
     def test_download_attempts_with_invalid_results_still_rotate(self):

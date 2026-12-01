@@ -161,7 +161,7 @@ def interrupt_at(transport, deadline, expired):
 
 
 @contextmanager
-def response(url, port, timeout, tls=None, extra_headers=None, *, window_seconds=None):
+def response(url, port, timeout, tls=None, extra_headers=None, *, window_seconds=None, method="GET"):
     address = urlsplit(url)
     if (address.scheme != "https" or not address.hostname or address.username is not None
             or address.fragment or not 0 < timeout <= 60):
@@ -183,7 +183,7 @@ def response(url, port, timeout, tls=None, extra_headers=None, *, window_seconds
         if window_seconds is not None:
             conn.sock.settimeout(max(timeout, window_seconds + 1))
         with interrupt_at(transport, deadline, ProbeDeadline):
-            conn.request("GET", path, headers={"Host": address.netloc, "Accept-Encoding": "identity",
+            conn.request(method, path, headers={"Host": address.netloc, "Accept-Encoding": "identity",
                                                "Cache-Control": "no-cache", **(extra_headers or {})})
             received = stack.enter_context(conn.getresponse())
         if window_seconds is None:
@@ -198,6 +198,14 @@ def small_probe(url, port, timeout):
     start = monotonic()
     with response(url, port, timeout) as message:
         return message.status, monotonic() - start
+
+
+def client_health_passes(url, port, timeout):
+    try:
+        with response(url, port, timeout, method="HEAD") as message:
+            return message.status == 204
+    except (OSError, http.client.HTTPException):
+        return False
 
 
 @dataclass(frozen=True)
@@ -340,15 +348,23 @@ def measure_download(url, port, timeout, size, digest=None, minimum_seconds=None
 
 def health_probe(targets, port, timeout):
     """Return actual reachability only where a known response was verified."""
-    results = []
-    for target in targets:
-        try:
-            status, duration = small_probe(target, port, timeout)
-        except (OSError, http.client.HTTPException):
-            results.append(("failed", None))
-        else:
-            results.append(("success" if status == 204 else "unknown", duration))
-    for target, (state, duration) in zip(targets, results, strict=True):
+    def sample():
+        results = {}
+        for target in targets:
+            try:
+                status, duration = small_probe(target, port, timeout)
+            except (OSError, http.client.HTTPException):
+                results[target] = "failed", None
+            else:
+                results[target] = "success" if status == 204 else "unknown", duration
+        return results
+
+    results = sample()
+    # Confirm a complete negative before it can revoke an existing path.
+    if len(results) == 2 and all(state == "failed" for state, _ in results.values()):
+        results = sample()
+    states = {target: state for target, (state, _) in results.items()}
+    for target, (state, duration) in results.items():
         if state != "success":
             continue
         samples = [duration]
@@ -360,21 +376,25 @@ def health_probe(targets, port, timeout):
             if status != 204:
                 break
             samples.append(duration)
-        return "success", (target, median(samples))
-    return ("failed" if results and all(state == "failed" for state, _ in results) else "unknown"), None
+        return "success", (target, median(samples)), states
+    return ("failed" if states and all(state == "failed" for state in states.values())
+            else "unknown"), None, states
 
 
 def collect_node(name, path, identity, settings, started):
     """One ephemeral loopback listener per effective route, with no fallback."""
     with core_tunnel({"proxies": path, "rules": [f"MATCH,{name}"],
                       "ipv6": False, "hosts": {}}) as port:
-        health, latency = health_probe(settings["health"], port, settings["timeout"])
+        health, latency, endpoints = health_probe(settings["health"], port, settings["timeout"])
         observations = [Observation(identity, "health", started, epoch_ms(), health)]
+        # Ordinary GET evidence cannot establish that stock clients' HEAD probes pass.
+        client_ready = [url for url in settings["client_health"]
+                        if endpoints.get(url) == "success" and client_health_passes(url, port, settings["timeout"])]
         if health == "success" and "exit" in settings:
             result = exit_probe(settings["exit"], port, settings["timeout"])
             observations.append(Observation(identity, "exit", started, epoch_ms(),
                                             result.result, result.country, result.ip, result.checks))
-        return observations, latency
+        return observations, latency, endpoints, client_ready
 
 
 def controlled_targets(settings):
@@ -409,20 +429,25 @@ def collect_round(proxies, settings, prior):
                 sample["lower_rate"] = sample["payload_bytes"] / speed["window_seconds"]
     first = []
     latencies = {}
+    endpoints = {}
     before = controlled_targets(settings)
     if before:
-        active_settings = {**settings, "health": before}
+        client_before = [url for url in before if client_health_passes(url, None, settings["timeout"])]
+        active_settings = {**settings, "health": before, "client_health": client_before}
 
         def one(item):
             name, (path, identity) = item
             try:
                 return name, collect_node(name, path, identity, active_settings, started)
             except (RuntimeError, OSError, http.client.HTTPException):
-                return name, ([Observation(identity, "health", started, epoch_ms(), "unknown")], None)
+                return name, ([Observation(identity, "health", started, epoch_ms(), "unknown")], None, {}, [])
 
         with ThreadPoolExecutor(max_workers=settings["concurrency"]) as executor:
-            for name, (observations, latency) in executor.map(one, sorted(paths.items())):
+            for name, (observations, latency, states, client_ready) in executor.map(one, sorted(paths.items())):
                 first.extend(observations)
+                health = observations[0]
+                endpoints[health.identity] = {"observed_at": health.observed_at,
+                                              "states": states, "client_ready": client_ready}
                 if latency is not None:
                     latencies[name] = latency
         ended = epoch_ms()
@@ -430,6 +455,19 @@ def collect_round(proxies, settings, prior):
         return record
     after = controlled_targets(settings)
     complete = before == after == settings["health"]
+    controlled = set(before) & set(after)
+    record["health_controls"] = [url for url in settings["health"] if url in controlled]
+    record["client_health_controls"] = [
+        url for url in client_before if url in controlled and client_health_passes(url, None, settings["timeout"])
+    ]
+    record["health_endpoints"] = endpoints
+    for row in endpoints.values():
+        states = row["states"]
+        for url in settings["health"]:
+            if url not in controlled and states.get(url) != "success":
+                states[url] = "unknown"
+            else:
+                states.setdefault(url, "unknown")
     if not complete:
         first = [Observation(item.identity, item.metric, item.round_started, item.observed_at, "unknown")
                  if item.result == "failed" else item for item in first]
