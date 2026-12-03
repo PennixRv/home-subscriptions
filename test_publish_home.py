@@ -126,12 +126,12 @@ class ProfileTest(unittest.TestCase):
             config = publisher.guarded_at(raw, wire, now)
             self.assertEqual([node["name"] for node in config["proxies"]],
                              ["D|US*|三网|1", "D|US|2", "D|SG*|3", "D|ZZ|4", "D|US|5"])
-            self.assertEqual(group(config, "🤖 ChatGPT 自动")["proxies"], ["D|US*|三网|1", "D|US|2", "D|US|5"])
+            self.assertEqual(group(config, "🤖 ChatGPT · D")["proxies"], ["D|US*|三网|1", "D|US|2", "D|US|5"])
             self.assertEqual(group(config, "🤖 Gemini")["proxies"], ["REJECT"])
             self.assertEqual(yaml.safe_load(js_render(raw, now, publisher.guarded_script(
                 {raw["x-home-snapshot"]: wire}))), config)
 
-    def test_backup_latency_cohort_gets_slots_without_mixing_scores(self):
+    def test_source_pools_keep_all_qualified_nodes_without_latency_ranking(self):
         now = 6 * HOUR
         nodes = [NODE | {"name": f"{'D' if i < 12 else 'L'}|US|{i}", "port": 410 + i} for i in range(21)]
         identities = {n: row[1] for n, row in explicit_paths(nodes).items()}
@@ -145,14 +145,19 @@ class ProfileTest(unittest.TestCase):
         raw, wire = guarded_pair(rule_bundle(), nodes, state, "home.test",
                                             "https://geo.home.test", now)["openclash"]
         config = publisher.guarded_at(raw, wire, now)
-        preferred = group(config, publisher.PREFERRED)
-        self.assertEqual(len(preferred["proxies"]), 20)
-        self.assertIn(nodes[-1]["name"], preferred["proxies"])
-        self.assertEqual(preferred["url"], state["health_urls"][1])
-        telegram = group(config, publisher.TELEGRAM_GROUP)
-        self.assertEqual(telegram["proxies"][2:-1], [n["name"] for n in [*nodes[:4], nodes[-1]]])
+        self.assertEqual(group(config, publisher.DEFAULT)["proxies"],
+                         [f"{publisher.DEFAULT} · D", f"{publisher.DEFAULT} · L"])
+        for source in ("D", "L"):
+            names = [node["name"] for node in nodes if node["name"].startswith(source + "|")]
+            for root in (publisher.DEFAULT, publisher.TELEGRAM_GROUP):
+                pool = group(config, f"{root} · {source}")
+                self.assertEqual(pool["type"], "url-test")
+                self.assertEqual(pool["proxies"], names)
+                self.assertEqual(pool["url"], publisher.CLIENT_HEALTH_URL)
+        self.assertFalse({publisher.PREFERRED, publisher.BASE, publisher.MANUAL}
+                         & {g["name"] for g in config["proxy-groups"]})
 
-    def test_nested_failover_reuses_common_proven_endpoint_without_changing_candidates(self):
+    def test_client_health_uses_selected_endpoint_independent_of_nas_dual_site_evidence(self):
         now = 6 * HOUR
         primary, backup = "https://primary.test/check", "https://backup.test/check"
         nodes = [NODE | {"name": f"{'D' if i < 12 else 'L'}|US|{i}", "port": 410 + i} for i in range(21)]
@@ -183,16 +188,18 @@ class ProfileTest(unittest.TestCase):
                 for raw, wire in profiles.values():
                     config = publisher.guarded_at(raw, wire, now)
                     self.assertEqual(len(config["proxies"]), 21)
-                    covered = backup in control and state_changes == ("success", now)
-                    self.assertEqual(group(config, publisher.DEFAULT)["url"], backup if covered else primary)
-                    self.assertEqual(group(config, publisher.BASE)["url"],
-                                     backup if covered else primary)
-                    self.assertEqual(len(group(config, publisher.PREFERRED)["proxies"]), 20)
+                    for automatic in config["proxy-groups"]:
+                        if automatic["type"] in {"fallback", "url-test"}:
+                            self.assertEqual(automatic["url"], publisher.CLIENT_HEALTH_URL)
+                            self.assertEqual(automatic["expected-status"], 204)
+                    self.assertEqual(len(group(config, f"{publisher.DEFAULT} · D")["proxies"]), 12)
+                    self.assertEqual(len(group(config, f"{publisher.DEFAULT} · L")["proxies"]), 9)
+                    self.assertFalse(any(g.get("hidden") for g in config["proxy-groups"]))
 
-    def test_disjoint_recovery_preserves_three_profiles_and_expires_special_members(self):
+    def test_three_profiles_prune_expired_performance_pools_recursively(self):
         now, speed_at = 68 * HOUR, 20 * HOUR + 1
         p, b = "https://primary.test/check", "https://backup.test/check"
-        nodes = [NODE | {"name": "A"}, OTHER | {"name": "B"}, OTHER | {"name": "C", "port": 444}]
+        nodes = [NODE, OTHER, OTHER | {"name": "L|ZZ|2", "port": 444}]
         a, alt, c = [row[1] for row in explicit_paths(nodes).values()]
         bundle = rule_bundle()
         bundle["rules"].insert(-1, f"DOMAIN,download.test,{publisher.DOWNLOAD_GROUP}")
@@ -218,15 +225,20 @@ class ProfileTest(unittest.TestCase):
                     self.assertEqual(config["proxies"], [])
                     self.assertEqual(home["proxies"], ["REJECT"])
                     continue
-                self.assertEqual(home["proxies"][2:], [publisher.PREFERRED, publisher.BASE])
-                self.assertEqual(group(config, home["proxies"][1])["proxies"], ["A", "B", "C"])
-                self.assertEqual(group(config, publisher.MANUAL)["proxies"], ["A", "B", "C"])
+                self.assertEqual(home["proxies"], [f"{publisher.DEFAULT} · D", f"{publisher.DEFAULT} · L"])
+                self.assertEqual(group(config, home["proxies"][0])["proxies"], ["D|ZZ|1"])
+                self.assertEqual(group(config, home["proxies"][1])["proxies"], ["L|ZZ|1", "L|ZZ|2"])
                 for name in (publisher.TELEGRAM_GROUP, publisher.DOWNLOAD_GROUP):
                     special = group(config, name)
-                    scan = group(config, special["proxies"][1])
-                    self.assertEqual(scan["proxies"], ["A", publisher.DEFAULT] if stamp == now else [publisher.DEFAULT])
+                    self.assertEqual(special["proxies"][-1], publisher.DEFAULT)
+                    self.assertEqual(len(special["proxies"]), 2 if stamp == now else 1)
+                    if stamp == now:
+                        pool = group(config, special["proxies"][0])
+                        if name == publisher.DOWNLOAD_GROUP:
+                            pool = group(config, pool["proxies"][0])
+                        self.assertEqual(pool["proxies"], ["D|ZZ|1"])
 
-    def test_same_qualified_ai_overflow_needs_common_stock_core_probe(self):
+    def test_all_strict_candidates_remain_independent_of_client_endpoint_proof(self):
         now = 6 * HOUR
         target = "https://primary.test/check"
         nodes = [NODE | {"name": f"D|US|{i}", "port": 410 + i} for i in range(6)]
@@ -237,15 +249,16 @@ class ProfileTest(unittest.TestCase):
                              for i in identities for m in ("health", "claude")],
                  "latencies": dict(zip(identities, [0.1, 0.2, 0.3, 0.4, 0.5, 0.6])),
                  "health_endpoints": {i: {"observed_at": now, "client_ready": [target]} for i in identities}}
-        for covered, expected in ((False, 5), (True, 6)):
+        for covered in (False, True):
             state["health_endpoints"][identities[-1]]["client_ready"] = [target] if covered else []
             for raw, wire in guarded_pair(rule_bundle(), nodes, state, "home.test", "https://geo.home.test", now).values():
                 config = publisher.guarded_at(raw, wire, now)
                 group_ai = group(config, "🤖 Claude")
-                automatic = group(config, "🤖 Claude 自动")
-                self.assertEqual(len(group_ai["proxies"]), 7)
-                self.assertEqual(len(automatic["proxies"]), expected)
-                self.assertEqual(automatic["proxies"], [f"D|ZZ|{i}" for i in range(expected)])
+                automatic = group(config, "🤖 Claude · D")
+                self.assertEqual(group_ai["type"], "fallback")
+                self.assertEqual(group_ai["proxies"], ["🤖 Claude · D"])
+                self.assertEqual(automatic["type"], "url-test")
+                self.assertEqual(automatic["proxies"], [f"D|ZZ|{i}" for i in range(6)])
                 expired = publisher.guarded_at(raw, wire, now + 12 * HOUR)
                 self.assertEqual(group(expired, "🤖 Claude")["proxies"], ["REJECT"])
 
@@ -401,12 +414,56 @@ class ProfileTest(unittest.TestCase):
         row["unlock_check_at"] = (now - timedelta(hours=1)).isoformat()
         self.assertFalse(read([NODE], "8.8.8.8"))
 
-    def test_ai_shortlist_retains_incumbent_and_prefers_distinct_exits_and_sources(self):
-        names = ["D|1", "D|2", "D|3", "L|1", "L|2"]
-        evidence = {n: {"exit_ip": ip} for n, ip in zip(names, ("a", "a", "b", "c", "c"))}
-        output = publisher.ai_shortlist(names, {n: n for n in names}, evidence,
-                                        {"D|1": 0.01, "L|2": 0.15}, {n: {} for n in names}, "D|2")
-        self.assertEqual(output, ["D|2", "L|2", "D|3"])
+    def test_strict_source_graph_rejects_cross_source_and_default_escapes(self):
+        now = 6 * HOUR
+        identity = explicit_paths([NODE])[NODE["name"]][1]
+        state = {"outage": False, "records": [
+            asdict(Observation(identity, metric, now, now, "success"))
+            for metric in ("health", "claude")], "speed": {}}
+        _, wire = guarded_pair(rule_bundle(), [NODE], state, "home.test", "https://geo.home.test", now)["openclash"]
+        original = {"proxies": wire[0], "proxy-groups": wire[1]}
+        for target, members in (
+            ("🤖 Claude", [publisher.DEFAULT]),
+            ("🤖 Claude · D", [publisher.DEFAULT]),
+            ("🤖 Claude · L", [NODE["name"]]),
+        ):
+            with self.subTest(target=target):
+                profile, expiries = deepcopy(original), deepcopy(wire[3])
+                group(profile, target)["proxies"] = members
+                if target == "🤖 Claude · L":
+                    expiries[target] = {NODE["name"]: now + HOUR}
+                with self.assertRaises(ValueError):
+                    publisher.guarded_template(profile, wire[2], expiries)
+
+    def test_strict_source_expiry_and_six_independent_manual_groups(self):
+        now = 6 * HOUR
+        paths = explicit_paths([NODE, OTHER])
+        a, b = (paths[node["name"]][1] for node in (NODE, OTHER))
+        records = [Observation(i, "health", now, now, "success") for i in (a, b)]
+        records += [Observation(a, "claude", now - HOUR, now - HOUR, "success"),
+                    Observation(b, "claude", now, now, "success")]
+        manual = ("💳 支付", "🎬 媒体", "🎮 游戏", "🐟 漏网之鱼", "💬 即时通讯", "🤖 其他 AI")
+        bundle = rule_bundle()
+        bundle["rules"][-1:-1] = [f"DOMAIN,business-{i}.test,{name}" for i, name in enumerate(manual)]
+        state = {"outage": False, "records": [asdict(o) for o in records], "speed": {}}
+        for raw, wire in guarded_pair(bundle, [NODE, OTHER], state, "home.test",
+                                      "https://geo.home.test", now).values():
+            script = publisher.guarded_script({raw["x-home-snapshot"]: wire})
+            for stamp, expected in (
+                (now, ["🤖 Claude · D", "🤖 Claude · L"]),
+                (now + 11 * HOUR, ["🤖 Claude · L"]),
+                (now + 12 * HOUR, ["REJECT"]),
+            ):
+                actual = publisher.guarded_at(raw, wire, stamp)
+                self.assertEqual(yaml.safe_load(js_render(raw, stamp, script)), actual)
+                self.assertEqual(group(actual, "🤖 Claude")["proxies"], expected)
+                for name in manual:
+                    selected = group(actual, name)
+                    self.assertEqual(selected["type"], "select")
+                    self.assertEqual(selected["proxies"],
+                                     [publisher.DEFAULT, NODE["name"], OTHER["name"]]
+                                     if stamp < now + 12 * HOUR else ["REJECT"])
+                self.assertEqual(group(actual, "🤖 ChatGPT")["proxies"], ["REJECT"])
 
     def test_both_profiles_use_native_unlock_with_independent_country_and_health(self):
         now = datetime(2026, 11, 27, 8, tzinfo=UTC)
@@ -438,8 +495,8 @@ class ProfileTest(unittest.TestCase):
             actual = publisher.guarded_at(raw, wire, stamp)
             self.assertEqual(group(actual, "🤖 ChatGPT")["proxies"], ["REJECT"])
             for name in ("🤖 Gemini", "🤖 Claude"):
-                self.assertEqual(group(actual, name)["proxies"], [f"{name} 自动", NODE["name"]])
-                self.assertEqual(group(actual, f"{name} 自动")["proxies"], [NODE["name"]])
+                self.assertEqual(group(actual, name)["proxies"], [f"{name} · D"])
+                self.assertEqual(group(actual, f"{name} · D")["proxies"], [NODE["name"]])
         members["raw-0"] = node_row(0, openai=("available", "us"), gemini=("available", "JP"))
         actual = publisher.native_ai_observations(nodes, aliases, members, now)
         self.assertTrue(any(o.metric == "openai" and o.exit_country == "US" and o.result == "success"
@@ -465,19 +522,22 @@ class ProfileTest(unittest.TestCase):
             script = publisher.guarded_script({raw["x-home-snapshot"]: wire})
             good = yaml.safe_load(js_render(raw, now, script))
             self.assertEqual(good["proxies"], [NODE])
-            self.assertEqual(group(good, publisher.MANUAL)["proxies"], [NODE["name"]])
-            self.assertEqual(group(good, "🤖 ChatGPT")["proxies"], ["🤖 ChatGPT 自动", NODE["name"]])
-            self.assertEqual(group(good, "🤖 ChatGPT 自动")["proxies"], [NODE["name"]])
+            self.assertEqual(group(good, f"{publisher.DEFAULT} · D")["proxies"], [NODE["name"]])
+            self.assertEqual(group(good, "🤖 ChatGPT")["proxies"], ["🤖 ChatGPT · D"])
+            self.assertEqual(group(good, "🤖 ChatGPT · D")["proxies"], [NODE["name"]])
             self.assertEqual(group(good, "🤖 Gemini")["proxies"], ["REJECT"])
             self.assertEqual(group(good, publisher.TELEGRAM_GROUP)["proxies"], [publisher.DEFAULT])
-            self.assertEqual(group(good, publisher.DOWNLOAD_GROUP)["proxies"], [NODE["name"], publisher.DEFAULT])
+            self.assertEqual(group(good, publisher.DOWNLOAD_GROUP)["proxies"],
+                             [f"{publisher.DOWNLOAD_GROUP} · 目标0", publisher.DEFAULT])
+            target = group(good, f"{publisher.DOWNLOAD_GROUP} · 目标0")
+            self.assertEqual(group(good, target["proxies"][0])["proxies"], [NODE["name"]])
             self.assertIn(download_rule, good["rules"])
             expired = yaml.safe_load(js_render(raw, now + 12 * HOUR, script))
             self.assertEqual(expired["proxies"], [])
             self.assertEqual(group(expired, publisher.DEFAULT)["proxies"], ["REJECT"])
             self.assertEqual(group(expired, "🤖 ChatGPT")["proxies"], ["REJECT"])
 
-    def test_download_selection_reserves_backup_and_telegram_prefers_latency(self):
+    def test_download_preserves_target_band_priority_without_truncating_members(self):
         now = 6 * HOUR
         nodes = [NODE | {"name": f"D|US|{i}", "port": 410 + i} for i in range(1, 9)]
         paths = explicit_paths(nodes)
@@ -496,10 +556,17 @@ class ProfileTest(unittest.TestCase):
                                             "https://geo.home.test", now)["openclash"]
         config = publisher.guarded_at(raw, wire, now)
         self.assertEqual(group(config, publisher.TELEGRAM_GROUP)["proxies"],
-                         [node["name"] for node in nodes[1:6][::-1]] + [publisher.DEFAULT])
+                         [f"{publisher.TELEGRAM_GROUP} · D", publisher.DEFAULT])
+        self.assertEqual(group(config, f"{publisher.TELEGRAM_GROUP} · D")["proxies"],
+                         [node["name"] for node in nodes[:6]])
         self.assertEqual(group(config, publisher.DOWNLOAD_GROUP)["proxies"],
-                         [node["name"] for node in [*nodes[:5], nodes[-1]]] + [publisher.DEFAULT])
-        self.assertIn(nodes[-1]["name"], group(config, publisher.MANUAL)["proxies"])
+                         [f"{publisher.DOWNLOAD_GROUP} · 目标0",
+                          f"{publisher.DOWNLOAD_GROUP} · 目标1", publisher.DEFAULT])
+        main = group(config, f"{publisher.DOWNLOAD_GROUP} · 目标0")
+        self.assertEqual(group(config, main["proxies"][0])["proxies"], [node["name"] for node in nodes[:6]])
+        self.assertEqual(group(config, main["proxies"][1])["proxies"], [nodes[-2]["name"]])
+        backup = group(config, f"{publisher.DOWNLOAD_GROUP} · 目标1")
+        self.assertEqual(group(config, backup["proxies"][0])["proxies"], [nodes[-1]["name"]])
 
     def test_observed_region_and_source_carrier_replace_all_refs_without_changing_path(self):
         now = 6 * HOUR
@@ -520,10 +587,10 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual(child["name"], "L|ZZ|1")
         self.assertEqual(child["dialer-proxy"], parent["name"])
         self.assertEqual(set(identities.values()), {path[1] for path in explicit_paths(config["proxies"]).values()})
-        self.assertEqual(group(config, publisher.PREFERRED)["proxies"], [parent["name"]])
-        self.assertEqual(group(config, publisher.BASE)["proxies"], [child["name"]])
+        self.assertEqual(group(config, f"{publisher.DEFAULT} · D")["proxies"], [parent["name"]])
+        self.assertEqual(group(config, f"{publisher.DEFAULT} · L")["proxies"], [child["name"]])
         self.assertEqual(group(config, "🤖 ChatGPT")["proxies"], ["REJECT"])
-        self.assertEqual(group(config, "🤖 Claude 自动")["proxies"], [parent["name"]])
+        self.assertEqual(group(config, "🤖 Claude · D")["proxies"], [parent["name"]])
         self.assertEqual(yaml.safe_load(js_render(raw, now, publisher.guarded_script(
             {raw["x-home-snapshot"]: wire}))), config)
 

@@ -12,6 +12,7 @@ from uuid import uuid4
 
 PROBE = r"""
 from contextlib import closing
+from dataclasses import asdict
 import fcntl
 import http.client
 from pathlib import Path
@@ -20,6 +21,9 @@ import sqlite3
 from tempfile import TemporaryDirectory
 from source_fetch import download_source, source_tunnel
 from validation import GEO, check_core
+import publisher
+from qualification import HOUR, Observation
+from node_probe import explicit_paths
 
 path = Path("/app-data/db/sublink.db")
 with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
@@ -49,7 +53,31 @@ with TemporaryDirectory(dir="/validation", prefix="run-") as work:
         assert str(error) == "Offline Mihomo validation failed or result did not match inputs"
     else:
         raise AssertionError("Mihomo accepted an unknown policy group")
+    now = 6 * HOUR
+    nodes = [{"name": f"{source}|US|1", "type": "ss", "server": f"192.0.2.{i}",
+              "port": 443, "cipher": "aes-128-gcm", "password": "synthetic"}
+             for i, source in enumerate(("D", "L"), 1)]
+    identities = [row[1] for row in explicit_paths(nodes).values()]
+    records = [asdict(Observation(identity, metric, now, now, "success", "US",
+                                 "1.1.1.1" if metric == "exit" else None))
+               for identity in identities for metric in ("health", "exit", "openai", "claude", "gemini")]
+    state = {"outage": False, "round": now, "records": records, "ipv4_verified": dict.fromkeys(identities, now),
+             "speed": {identity: {"observed_at": now, "payload_bytes": 4_194_304,
+                                  "duration": 1.0, "valid": True, "target": i}
+                       for i, identity in enumerate(identities)}}
+    targets = {*publisher.AI, publisher.TELEGRAM_GROUP, publisher.DOWNLOAD_GROUP,
+               "💳 支付", "🎬 媒体", "🎮 游戏", "🐟 漏网之鱼", "💬 即时通讯", "🤖 其他 AI"}
+    bundle = {"rule-providers": {},
+              "rules": [f"DOMAIN,fixture-{i}.test,{name}" for i, name in enumerate(sorted(targets))]
+                       + [f"MATCH,{publisher.DEFAULT}"]}
+    publisher.ROOT_DNS = dict.fromkeys(publisher.DOWNLOAD_PROFILES, {})
+    for kind, (raw, wire) in publisher.guarded_pair(
+            bundle, nodes, state, "example.test", "https://geo.example.test", now).items():
+        check_core(run, kind, "source-pools", publisher.dump_profile(publisher.guarded_at(raw, wire, now)).encode())
+        check_core(run, kind, "expired-pools", publisher.dump_profile(
+            publisher.guarded_at(raw, wire, now + 12 * HOUR)).encode())
 print("Compose validator: accepted the valid profile and rejected an invalid group")
+print("Compose validator: accepted three source/band profiles and their expired reject graphs")
 
 with socket.socket() as forbidden, socket.socket() as failed_proxy:
     forbidden.bind(("127.0.0.1", 0))
