@@ -1,0 +1,6 @@
+# Optional: reach the real HTTPS reverse proxy over its LAN address.
+services:
+  publisher:
+    extra_hosts:
+      - "${SUBSCRIPTION_HOST:?subscription hostname required}=${PUBLISHER_INGRESS_IP:?ingress LAN IP required}"
+      - "${RULES_HOST:?rules hostname required}=${PUBLISHER_INGRESS_IP:?ingress LAN IP required}"

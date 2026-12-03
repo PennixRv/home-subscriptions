@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from urllib.error import HTTPError, URLError
 
 import publisher
 import schedule
@@ -11,6 +12,51 @@ import validation
 
 
 class RuntimeTest(unittest.TestCase):
+    def test_readback_failure_records_context_without_private_exception_text(self):
+        private_url = "https://fixture.test/c/?token=do-not-log-this"
+        errors = (
+            URLError(TimeoutError(110, private_url)),
+            HTTPError(private_url, 503, private_url, None, None),
+            RuntimeError(private_url),
+        )
+        for error in errors:
+            if isinstance(error, HTTPError):
+                self.addCleanup(error.close)
+            with self.subTest(error=type(error).__name__):
+                with self.assertLogs(publisher.LOGGER, level="ERROR") as logs:
+                    with self.assertRaises(type(error)) as caught:
+                        with publisher.readback_stage("formal-subscription", "openclash"):
+                            raise error
+                self.assertIs(caught.exception, error)
+                output = "\n".join(logs.output)
+                self.assertIn("phase=formal-subscription target=openclash", output)
+                self.assertIn(f"error={type(error).__name__}", output)
+                self.assertNotIn(private_url, output)
+                self.assertNotIn("token=", output)
+                if isinstance(error, URLError) and not isinstance(error, HTTPError):
+                    self.assertIn("reason=TimeoutError errno=110", output)
+                if isinstance(error, HTTPError):
+                    self.assertIn("status=503", output)
+
+    def test_readback_success_does_not_log_an_error(self):
+        with self.assertNoLogs(publisher.LOGGER, level="ERROR"):
+            with publisher.readback_stage("formal-subscription", "openclash"):
+                pass
+
+    def test_geo_readback_error_identifies_the_actual_file(self):
+        with TemporaryDirectory() as temporary:
+            staging = Path(temporary)
+            for name in validation.GEO.values():
+                (staging / name).write_bytes(b"fixture")
+            failure = URLError(TimeoutError(110, "private-url"))
+            with patch.object(publisher.MANAGEMENT_HTTP, "open", side_effect=failure) as request:
+                with self.assertLogs(publisher.LOGGER, level="ERROR") as logs:
+                    with self.assertRaises(URLError) as caught:
+                        publisher.verify_public_geo("https://fixture.test", staging)
+            self.assertIs(caught.exception, failure)
+            self.assertEqual(request.call_count, 1)
+            self.assertIn("phase=formal-geodata target=GeoSite.dat", "\n".join(logs.output))
+
     def test_example_is_valid_and_duplicate_sources_are_rejected(self):
         with TemporaryDirectory() as temporary, patch.multiple(
             publisher, API=publisher.API, INVENTORY_CIDR=publisher.INVENTORY_CIDR,

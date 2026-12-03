@@ -106,6 +106,18 @@ def main():
         (state_mount,) = guard["volumes"]
         assert state_mount["target"] == "/publisher-state" and state_mount["read_only"]
         assert state_mount["source"] == settings["PUBLISHER_STATE"]
+        ingress_env = env | {
+            "SUBSCRIPTION_HOST": "subscriptions.example.org",
+            "RULES_HOST": "rules.example.org",
+            "PUBLISHER_INGRESS_IP": "192.0.2.1",
+        }
+        ingress = json.loads(subprocess.check_output(
+            [*command, "-f", str(base / "compose.ingress.yaml"), "--profile", "download-guard",
+             "config", "--format", "json"], env=ingress_env, text=True, timeout=30,
+        ))
+        hosts = ingress["services"]["publisher"].pop("extra_hosts")
+        assert set(hosts) == {"subscriptions.example.org=192.0.2.1", "rules.example.org=192.0.2.1"}
+        assert ingress == config
         path = Path(settings["SUBLINK_DB"]) / "sublink.db"
         with closing(sqlite3.connect(path)) as live, Path(settings["RULES_STATE"], ".publish.lock").open("w") as lock:
             live.execute("PRAGMA journal_mode=WAL")

@@ -8,7 +8,7 @@ import os
 import re
 import sqlite3
 from collections import Counter
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta, timezone
@@ -18,7 +18,7 @@ from math import isfinite
 from pathlib import Path
 from shutil import copyfile
 from tempfile import TemporaryDirectory
-from time import sleep, time_ns
+from time import monotonic, sleep, time_ns
 from unicodedata import normalize
 from urllib.parse import urlencode, urlsplit
 from urllib.request import (
@@ -1192,11 +1192,29 @@ def download_admission(candidate, shares):
     return admission
 
 
+@contextmanager
+def readback_stage(phase, target):
+    started = monotonic()
+    try:
+        yield
+    except Exception as error:
+        reason = getattr(error, "reason", error)
+        # Exception messages can contain private sharing URLs or credentials.
+        LOGGER.error(
+            "guarded_readback phase=%s target=%s error=%s reason=%s errno=%s status=%s elapsed_ms=%d",
+            phase, target, type(error).__name__, type(reason).__name__,
+            getattr(reason, "errno", None), getattr(error, "code", None),
+            (monotonic() - started) * 1000,
+        )
+        raise
+
+
 def verify_public_geo(origin, staging):
     for name in GEO.values():
         expected = (staging / name).read_bytes()
-        with MANAGEMENT_HTTP.open(Request(f"{origin}/{name}", headers={"Accept-Encoding": "identity"}),
-                                  timeout=30) as response:
+        with readback_stage("formal-geodata", name), MANAGEMENT_HTTP.open(
+            Request(f"{origin}/{name}", headers={"Accept-Encoding": "identity"}), timeout=30,
+        ) as response:
             if (response.status != 200 or response.headers.get("Content-Encoding", "identity") != "identity"
                     or response.read(len(expected) + 1) != expected):
                 raise RuntimeError("Public rule database differs from the staged batch")
@@ -1753,9 +1771,10 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
                        "version": script_digest, "content": script}), lambda: managed_script(key) == (script_id, script))
         for kind, raw in candidate["templates"].items():
             origin = API if download_guard else args.verify_origin
-            profile = guarded_readback(origin, shares[kind]["url"], raw,
-                                       snapshots[raw["x-home-snapshot"]],
-                                       **({"direct": True} if download_guard else {}))
+            with readback_stage("native-subscription" if download_guard else "formal-subscription", kind):
+                profile = guarded_readback(origin, shares[kind]["url"], raw,
+                                           snapshots[raw["x-home-snapshot"]],
+                                           **({"direct": True} if download_guard else {}))
             check_core(staging, kind, "guarded-native", profile)
 
         def confirm_native():
@@ -1785,8 +1804,9 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
             write_state(journal, pending)
             write_state(HOME / DOWNLOAD_ADMISSION, admission)
             for kind, raw in candidate["templates"].items():
-                guarded_readback(args.verify_origin, shares[kind]["url"], raw,
-                                 snapshots[raw["x-home-snapshot"]], direct=True)
+                with readback_stage("formal-subscription", kind):
+                    guarded_readback(args.verify_origin, shares[kind]["url"], raw,
+                                     snapshots[raw["x-home-snapshot"]], direct=True)
             verify_public_geo(args.geo_origin, staging)
             confirm_native()
             if (RULES / "current").resolve(strict=True).name != candidate["batch"]:
