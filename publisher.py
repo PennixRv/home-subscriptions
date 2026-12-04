@@ -458,12 +458,12 @@ class NativeUnlockPending(RuntimeError):
 
 
 def native_unlock_batch(db, job, now, after=None):
-    """Read the upstream's completed scheduled task, not a wall-clock guess."""
+    """Read the configured census after a scheduled or explicit manual run."""
     if not job:
         raise RuntimeError("Guarded publication requires native_unlock_job")
     row = db.execute(
         """SELECT id,status,started_at,completed_at,result FROM tasks
-           WHERE type='speed_test' AND trigger='scheduled' AND name=?
+           WHERE type='speed_test' AND trigger IN ('scheduled','manual') AND name=?
            ORDER BY created_at DESC,id DESC LIMIT 1""", (job,),
     ).fetchone()
     if row is None or row[1] != "completed":

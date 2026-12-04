@@ -293,15 +293,49 @@ class ProfileTest(unittest.TestCase):
                 CREATE TABLE tasks(id, name, type, trigger, status, started_at, completed_at, created_at, result);
             """)
             result = json.dumps({"unlockEnabled": True, "unlockProviders": list(publisher.AI_SERVICE.values())})
+            for trigger in ("scheduled", "manual"):
+                with self.subTest(trigger=trigger):
+                    db.execute("DELETE FROM tasks")
+                    db.execute("INSERT INTO tasks VALUES(?,?,?,?,?,?,?,?,?)",
+                               ("r1", "job", "speed_test", trigger, "completed", start.isoformat(),
+                                end.isoformat(), start.isoformat(), result))
+                    db.commit()
+                    self.assertEqual(publisher.native_unlock_batch(db, "job", now, start), ("r1", start, end))
+                    with self.assertRaises(publisher.NativeUnlockPending):
+                        publisher.native_unlock_batch(db, "job", now, end)
+                    db.execute("UPDATE tasks SET status='running'")
+                    db.commit()
+                    with self.assertRaises(publisher.NativeUnlockPending):
+                        publisher.native_unlock_batch(db, "job", now)
+
+    def test_new_manual_census_cannot_reuse_an_older_scheduled_success(self):
+        now = datetime(2026, 1, 1, 13, tzinfo=UTC)
+        start = now - timedelta(minutes=10)
+        end = now - timedelta(minutes=1)
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("""
+                CREATE TABLE tasks(id, name, type, trigger, status, started_at, completed_at, created_at, result);
+            """)
+            complete = json.dumps({"unlockEnabled": True, "unlockProviders": list(publisher.AI_SERVICE.values())})
             db.execute("INSERT INTO tasks VALUES(?,?,?,?,?,?,?,?,?)",
-                       ("r1", "job", "speed_test", "scheduled", "completed", start.isoformat(),
-                        end.isoformat(), start.isoformat(), result))
-            db.commit()
-            self.assertEqual(publisher.native_unlock_batch(db, "job", now, start), ("r1", start, end))
+                       ("old", "job", "speed_test", "scheduled", "completed",
+                        (start - timedelta(hours=1)).isoformat(), start.isoformat(),
+                        (start - timedelta(hours=1)).isoformat(), complete))
+            db.execute("INSERT INTO tasks VALUES(?,?,?,?,?,?,?,?,?)",
+                       ("new", "job", "speed_test", "manual", "running",
+                        start.isoformat(), None, start.isoformat(), "{}"))
             with self.assertRaises(publisher.NativeUnlockPending):
-                publisher.native_unlock_batch(db, "job", now, end)
-            db.execute("UPDATE tasks SET status='running'")
-            db.commit()
+                publisher.native_unlock_batch(db, "job", now)
+            partial = json.dumps({"unlockEnabled": True, "unlockProviders": ["openai", "claude"]})
+            db.execute("UPDATE tasks SET status='completed',completed_at=?,result=? WHERE id='new'",
+                       (end.isoformat(), partial))
+            with self.assertRaises(publisher.NativeUnlockPending):
+                publisher.native_unlock_batch(db, "job", now)
+            db.execute("UPDATE tasks SET result=? WHERE id='new'", (complete,))
+            self.assertEqual(publisher.native_unlock_batch(db, "job", now), ("new", start, end))
+            db.execute("UPDATE tasks SET trigger='airport_update' WHERE id='new'")
+            self.assertEqual(publisher.native_unlock_batch(db, "job", now)[0], "old")
+            db.execute("UPDATE tasks SET name='another-job' WHERE id='old'")
             with self.assertRaises(publisher.NativeUnlockPending):
                 publisher.native_unlock_batch(db, "job", now)
 
