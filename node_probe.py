@@ -408,8 +408,10 @@ def controlled_targets(settings):
     return active
 
 
-def collect_round(proxies, settings, prior):
+def collect_round(proxies, settings, prior, *, health_only=False):
     """Keep positive observations; declare negatives only with full controls."""
+    if health_only:
+        settings = {key: value for key, value in settings.items() if key not in {"exit", "speed"}}
     paths, entry_counts = ipv4_probe_paths(explicit_paths(proxies), settings["concurrency"])
     started = epoch_ms()
     ended = started

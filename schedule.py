@@ -61,6 +61,10 @@ def attempt(slot, home, publish, *, guarded=False, now=None):
         write_state(marker, record)
         try:
             result = publish()
+        except publisher.StabilityPending as error:
+            retry = datetime.fromtimestamp(error.retry_after / 1000, ZONE).isoformat()
+            write_state(marker, {**record, "status": "waiting_stability", "retry_after": retry})
+            print(f"Scheduled publication waiting for stability until {retry}", flush=True)
         except publisher.NativeUnlockPending as error:
             write_state(marker, {**record, "status": "waiting_native",
                                  "retry_after": (now + timedelta(minutes=5)).isoformat()})

@@ -9,6 +9,8 @@ from unittest.mock import patch
 
 import download_guard as guard
 import publisher
+from node_probe import explicit_paths
+from qualification import STABILITY_GAP
 from state import write_state
 
 
@@ -151,6 +153,7 @@ class DownloadGuardTest(unittest.TestCase):
         self.assertNotIn(self.tokens["openclash"], json.dumps(self.admission))
 
     def test_failed_public_readback_does_not_leave_an_admitted_round_after_writer_exit(self):
+        self.now = 2 * STABILITY_GAP + 10
         templates = self.home / "templates"
         templates.mkdir()
         rules = self.home / "rules"
@@ -164,9 +167,22 @@ class DownloadGuardTest(unittest.TestCase):
         events = []
         write_state(self.release, {"round": 4, "batch": "past", "script": publisher.digest_text(before)})
         write_state(self.home / "shares.json", self.shares)
-        candidate = self.candidate | {"inventory": publisher.snapshot_stamp([]), "entry_ipv4_policy": 1,
-                                      "source_revision": "unchanged", "sources": {}, "degraded_sources": [],
+        sources = {name: {"input": name} for name in publisher.SOURCES}
+        probes = {"health": ["https://health.fixture.invalid/check"]}
+        candidate = self.candidate | {"round": self.now, "inventory": publisher.snapshot_stamp([]), "entry_ipv4_policy": 1,
+                                      "source_revision": "unchanged", "sources": sources, "degraded_sources": [],
                                       "source_fields": {}, "verified_sources": {}, "registry": {}}
+        paths = {name: value[1] for name, value in explicit_paths(
+            next(iter(candidate["snapshots"].values()))[0]).items()}
+        candidate["stability"] = {
+            "version": 1, "input": publisher.stability_binding(paths, sources, probes), "paths": paths,
+            "rounds": [{"round": stamp, "finished": stamp, "outage": False,
+                        "health_urls": probes["health"], "health_controls": probes["health"],
+                        "records": [{"identity": identity, "metric": "health", "round_started": stamp,
+                                     "observed_at": stamp, "result": "success"} for identity in paths.values()]}
+                       for stamp in (10, STABILITY_GAP + 10, self.now)],
+            "snapshots": publisher.snapshot_stamp(candidate["snapshots"]),
+        }
         write_state(self.home / "guarded-preview.json", candidate)
 
         def template(_key, name, text, *, exists):
@@ -191,21 +207,21 @@ class DownloadGuardTest(unittest.TestCase):
             return b"fixture"
 
         args = SimpleNamespace(guard_downloads=True, verify_origin="https://fixture.invalid",
-                               geo_origin="https://geo.fixture.invalid", native_unlock_job="job")
+                               geo_origin="https://geo.fixture.invalid", native_unlock_job="job", probes=probes)
         with (patch.multiple(publisher, HOME=self.home, SPOOL=self.home, RULES=rules, PREFIX="",
                             ROOT_DNS={kind: {} for kind in self.shares}, PC_TUN_MTU=None,
                             epoch_ms=lambda: self.now, enabled_airports=lambda: (),
                             managed_script=lambda _key: (1, script),
                             template_path=lambda name: templates / name,
                             read_subscription=lambda name, *a, **kw: self.shares[name],
-                            guarded_inputs=lambda *a: ({}, (), {}, (), "unchanged"),
+                            guarded_inputs=lambda *a: ({}, (), sources, (), "unchanged"),
                             rule_snapshot=lambda _stage: ({}, "fixture"), check_core=lambda *a: None,
                             template=template, api=api, guarded_readback=readback),
               self.assertRaisesRegex(RuntimeError, "Public fixture failure")):
             publisher.run_guarded(args, "key")
         self.assertEqual(events, ["template"] * 3 + ["script"] + ["private"] * 3 + ["public"])
         self.assertEqual(json.loads(self.release.read_bytes())["round"], 4)
-        self.assertEqual(json.loads(self.pending.read_bytes())["admission_round"], 5)
+        self.assertEqual(json.loads(self.pending.read_bytes())["admission_round"], self.now)
         self.assertFalse(guard.publisher_holds_lock(self.home))
         with self.assertRaises(guard.Unavailable):
             self.download()

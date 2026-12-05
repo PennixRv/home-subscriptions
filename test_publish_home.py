@@ -17,7 +17,7 @@ import yaml
 import publisher
 import source_fetch
 from node_probe import explicit_paths
-from qualification import HOUR, Observation
+from qualification import HOUR, STABILITY_GAP, Observation
 
 HERE = Path(__file__).resolve().parent
 NODE = {"name": "D|US|1", "type": "ss", "server": "192.0.2.10", "port": 443,
@@ -220,7 +220,7 @@ class ProfileTest(unittest.TestCase):
                 self.assertEqual(yaml.safe_load(js_render(raw, stamp, script)), config)
                 self.assertEqual(group(config, "🤖 Gemini")["proxies"], ["REJECT"])
                 home = group(config, publisher.DEFAULT)
-                self.assertEqual(home["interval"], 600 if kind == publisher.PHONE else 300)
+                self.assertEqual(home["interval"], 120 if kind == publisher.PHONE else 60)
                 if stamp == now + 12 * HOUR:
                     self.assertEqual(config["proxies"], [])
                     self.assertEqual(home["proxies"], ["REJECT"])
@@ -1100,13 +1100,23 @@ class ReleaseTest(unittest.TestCase):
         state = {"records": [], "speed": {}, "latencies": {}, "outage": False}
         guarded = guarded_pair(rule_bundle(), [NODE, OTHER], state,
                                          "home.test", "https://geo.home.test", 1000)
-        fresh = {"batch": "rules", "round": 2, "inventory": fresh_input, "registry": {}, "entry_ipv4_policy": 1,
-                 "source_revision": "receipt", "sources": {}, "verified_sources": {},
+        clock = 2 * STABILITY_GAP + 3
+        sources = {name: {"input": name} for name in publisher.SOURCES}
+        probes = {"health": ["https://health.fixture.test/check"]}
+        fresh = {"batch": "rules", "round": clock, "inventory": fresh_input, "registry": {}, "entry_ipv4_policy": 1,
+                 "source_revision": "receipt", "sources": sources, "verified_sources": {},
                  "degraded_sources": [], "source_fields": {},
                  "templates": {kind: raw for kind, (raw, _) in guarded.items()},
                  "snapshots": {raw["x-home-snapshot"]: wire for raw, wire in guarded.values()}}
+        fresh["stability"] = {
+            "version": 1, "input": publisher.stability_binding({}, sources, probes), "paths": {},
+            "rounds": [{"round": stamp, "finished": stamp, "records": [], "outage": False,
+                        "health_urls": probes["health"], "health_controls": probes["health"]}
+                       for stamp in (1, STABILITY_GAP + 2, clock)],
+            "snapshots": publisher.snapshot_stamp(fresh["snapshots"]),
+        }
         old = deepcopy(fresh)
-        old["round"], old["inventory"] = 1, "outdated"
+        old["inventory"] = "outdated"
         old["templates"]["openclash"]["dns"]["fake-ip-filter"].append("+.old.test")
         script_before = "fixture legacy script"
         pending = {"version": 4, "candidate": old, "shares": self.shares, "in_flight": "openclash",
@@ -1138,15 +1148,16 @@ class ReleaseTest(unittest.TestCase):
                     failure.sqlite_errorcode = sqlite3.SQLITE_BUSY
                     failure.sqlite_errorname = "SQLITE_BUSY"
                     raise failure
-                return members, None, {}, [], "receipt"
+                return members, None, sources, [], "receipt"
             return publisher.read_native(phase, read)
 
         with patch.multiple(publisher, SPOOL=self.stage.parent, DB=database, enabled_airports=lambda: [1, 2],
                             read_subscription=lambda name, target, *a, **kw: self.shares[name],
                             managed_script=lambda key: (1, script), api=update, template=self.write,
                             guarded_readback=lambda *args: b"fixture", rule_snapshot=lambda staging: ({}, "rules"),
-                            guarded_inputs=inputs), patch.object(publisher, "build_preview", return_value=fresh) as build:
-            opts = SimpleNamespace(verify_origin="https://fixture.test", native_unlock_job="job")
+                            guarded_inputs=inputs, epoch_ms=lambda: clock), patch.object(
+                                publisher, "build_preview", return_value=fresh) as build:
+            opts = SimpleNamespace(verify_origin="https://fixture.test", native_unlock_job="job", probes=probes)
             with self.assertRaisesRegex(RuntimeError, "Unconfirmed native write"):
                 publisher.run_guarded(opts, "key", recover=True, refresh=True)
             build.assert_not_called()
@@ -1160,7 +1171,7 @@ class ReleaseTest(unittest.TestCase):
             self.assertIn("code=5 type=SQLITE_BUSY result=stopped", events.output[-1])
             self.assertNotIn("fixture secret", "\n".join(events.output))
             self.assertEqual(attempts.count("confirm-sources"), 2)
-            self.assertEqual(json.loads(self.journal.read_bytes())["candidate"]["round"], 2)
+            self.assertEqual(json.loads(self.journal.read_bytes())["candidate"]["round"], clock)
             self.assertNotIn("in_flight", json.loads(self.journal.read_bytes()))
             self.assertFalse((self.home / "guarded-release.json").exists())
             locked = 1
@@ -1171,7 +1182,7 @@ class ReleaseTest(unittest.TestCase):
             self.assertIn("result=recovered", events.output[-1])
         self.assertEqual(self.writes, list(self.targets.values()))
         self.assertEqual(script, publisher.guarded_script(fresh["snapshots"]))
-        self.assertEqual(json.loads((self.home / "guarded-release.json").read_bytes())["round"], 2)
+        self.assertEqual(json.loads((self.home / "guarded-release.json").read_bytes())["round"], clock)
         self.assertFalse(self.journal.exists())
 
 

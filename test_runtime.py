@@ -140,6 +140,23 @@ class RuntimeTest(unittest.TestCase):
             self.assertEqual(json.loads((home / ".guarded-scheduled-slot.json").read_bytes())["status"],
                              "verified")
 
+    def test_stability_wait_releases_lock_and_retries_only_at_finished_round_deadline(self):
+        start = datetime(2026, 1, 2, 0, 5, tzinfo=schedule.ZONE)
+        with TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            def waiting():
+                raise publisher.StabilityPending(int((start + timedelta(minutes=7)).timestamp() * 1000))
+            schedule.attempt(start.isoformat(), home, waiting, guarded=True, now=start)
+            marker = json.loads((home / ".guarded-scheduled-slot.json").read_bytes())
+            self.assertEqual(marker["status"], "waiting_stability")
+            with patch("schedule.fcntl.flock", wraps=schedule.fcntl.flock) as lock:
+                schedule.attempt(start.isoformat(), home, lambda: self.fail("early round"),
+                                 guarded=True, now=start + timedelta(minutes=6))
+                lock.assert_called_once()
+            schedule.attempt(start.isoformat(), home, lambda: True, guarded=True,
+                             now=start + timedelta(minutes=7))
+            self.assertEqual(json.loads((home / ".guarded-scheduled-slot.json").read_bytes())["status"], "verified")
+
     def test_changed_bytes_and_new_worker_cannot_reuse_result(self):
         for change in ("configuration", "geo", "worker"):
             with self.subTest(change=change), TemporaryDirectory() as temporary:

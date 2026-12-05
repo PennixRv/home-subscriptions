@@ -39,7 +39,7 @@ from node_probe import (
     validate_settings,
     verified_ipv4_proxies,
 )
-from qualification import HOUR, Observation, exit_region, qualified_deadlines
+from qualification import HOUR, STABILITY_GAP, Observation, exit_region, qualified_deadlines, stability_deadlines
 from source_fetch import download_source, source_tunnel
 from state import sync_directory, write_state
 from validation import GEO, check_core
@@ -74,6 +74,7 @@ MANUAL = "手动选择"
 DIRECT_GROUP = "🎯 全球直连"
 TELEGRAM_GROUP = "💬 Telegram"
 DOWNLOAD_GROUP = "📥 代理下载"
+APPLE_GROUP = "🍎 Apple"
 AI = {"🤖 ChatGPT", "🤖 Claude", "🤖 Gemini"}
 AI_SERVICE = {"🤖 ChatGPT": "openai", "🤖 Claude": "claude", "🤖 Gemini": "gemini"}
 CLIENT_HEALTH_URL = "https://cp.cloudflare.com/generate_204"
@@ -83,6 +84,12 @@ UNMANAGED_FILTERS = ["ip_blacklist", "delay_time", "min_speed", "country_whiteli
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
+
+
+class StabilityPending(RuntimeError):
+    def __init__(self, retry_after):
+        super().__init__("Waiting for separated stability rounds")
+        self.retry_after = retry_after
 
 
 MANAGEMENT_HTTP = build_opener(ProxyHandler({}), NoRedirect())
@@ -717,7 +724,7 @@ def guarded_template(profile, node_until, group_until):
            not set(expiries) <= set(groups_by_name[name]["proxies"])
            for name, expiries in group_until.items()):
         raise ValueError("Unexpected group eligibility entry")
-    for name in AI & set(groups_by_name):
+    for name in (AI | {APPLE_GROUP}) & set(groups_by_name):
         root = groups_by_name[name]
         members = root["proxies"]
         expiry = group_until.get(name, {})
@@ -879,7 +886,7 @@ def display_labels(config, ordinary, deadlines, regions, operators):
 
 
 def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, operators=None,
-                 region_hints=None):
+                 region_hints=None, stable=None):
     ipv4 = observations["ipv4_verified"]
     proxies = verified_ipv4_proxies(proxies, ipv4, now)
     paths = explicit_paths(proxies)
@@ -890,6 +897,9 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
         census_outage=observations["outage"], current_round=current_round, region_hints=region_hints)
     ordinary = {name: min(expiry, ipv4[identities[name]] + ENTRY_IPV4_HOURS * HOUR)
                 for name, expiry in ordinary.items()}
+    if stable is not None:
+        ordinary = {name: min(expiry, stable[identities[name]]) for name, expiry in ordinary.items()
+                    if identities[name] in stable}
     ordinary = {name: expiry for name, expiry in ordinary.items()
                 if all(hop["name"] in ordinary for hop in paths[name][0])}
     nodes = [node for node in proxies if node["name"] in ordinary]
@@ -915,23 +925,28 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
     auto_groups = []
 
     def test_pool(name, members):
+        members = {node: min(expiry, ordinary[node]) for node, expiry in members.items()}
         service_deadlines[name] = members
         auto_groups.append({"name": name, "type": "url-test", "proxies": list(members) or ["REJECT"],
                             **test, "tolerance": 50})
         return name
 
     def source_pools(name, members):
-        return [test_pool(f"{name} · {source}",
-                          {node: members[node] for node in ordinary
-                           if node in members and node.startswith(source + "|")})
-                for source in ("D", "L")]
+        pools = []
+        for source in ("D", "L"):
+            pools.append(test_pool(f"{name} · {source}",
+                                   {node: members[node] for node in ordinary
+                                    if node in members and node.startswith(source + "|")}))
+            if source == "D":
+                auto_groups[-1].update(interval=60, **{"max-failed-times": 2})
+        return pools
 
     roots = []
     for group in config["proxy-groups"]:
         name = group["name"]
         if name in {PREFERRED, BASE, MANUAL}:
             continue
-        if name == DEFAULT:
+        if name in {DEFAULT, APPLE_GROUP}:
             group = {"name": name, "type": "fallback", "proxies": source_pools(name, ordinary), **test}
         elif name in AI_SERVICE:
             members = {node: businesses[AI_SERVICE[name]][node]
@@ -961,13 +976,16 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
             group["proxies"] = [DEFAULT, *ordinary]
         roots.append(group)
     config["proxy-groups"] = [*roots, *auto_groups]
+    for group in config["proxy-groups"]:
+        if group["type"] == "fallback":
+            group["interval"] = 60
     if "round" in observations:
         ordinary, service_deadlines = display_labels(config, ordinary, service_deadlines, regions, operators or {})
     profiles = derive_profiles(config, ROOT_DNS, PC_TUN_MTU)
     if PHONE in profiles:
         for group in profiles[PHONE]["proxy-groups"]:
             if "interval" in group:
-                group["interval"] = 600
+                group["interval"] = 120 if group["interval"] == 60 else 600
     return {
         kind: guarded_template(profile, ordinary, service_deadlines)
         for kind, profile in profiles.items()
@@ -1342,6 +1360,41 @@ def preview(args, *, native_after=None):
     return build_preview(args, native_after=native_after)
 
 
+def stability_binding(paths, sources, probes):
+    return snapshot_stamp({"policy": 1, "paths": paths, "probes": probes,
+                           "sources": [[name, sources[name]["input"]] for name in SOURCES]})
+
+
+def verify_stability(candidate, args):
+    """Check the same private proof at promotion, not only when rendering."""
+    proof = candidate.get("stability")
+    if (not isinstance(proof, dict) or proof.get("version") != 1
+            or proof.get("input") != stability_binding(proof.get("paths"), candidate["sources"], args.probes)
+            or proof.get("snapshots") != snapshot_stamp(candidate["snapshots"])):
+        raise RuntimeError("Regenerate the guarded preview with bound stability evidence")
+    deadlines = stability_deadlines(proof["rounds"], epoch_ms(), args.probes["health"])
+    if candidate["round"] != proof["rounds"][-1]["round"]:
+        raise RuntimeError("Guarded preview has a different stability round")
+    published = set()
+    for wire in candidate["snapshots"].values():
+        identities = {name: value[1] for name, value in explicit_paths(wire[0]).items()}
+        if (set(identities) != set(wire[2]) or any(
+                identity not in deadlines or identity not in proof["paths"].values()
+                or wire[2][name] > deadlines[identity]
+                for name, identity in identities.items())):
+            raise RuntimeError("Guarded nodes lack current three-round stability")
+        for members in wire[3].values():
+            if any(until > deadlines[identities[name]] for name, until in members.items()):
+                raise RuntimeError("Guarded group outlives its stability evidence")
+        published.update(identities.values())
+    path = HOME / "guarded-observations.json"
+    latest = json.loads(path.read_bytes()) if path.exists() else {}
+    if any(item["metric"] == "health" and item["identity"] in published
+           and item["round_started"] >= candidate["round"] and item["result"] == "failed"
+           for item in latest.get("records", [])):
+        raise RuntimeError("A newer failed observation revoked guarded stability")
+
+
 def build_preview(args, *, native_after=None):
     if args.probes is None:
         raise RuntimeError("Guarded preview requires private probe configuration")
@@ -1376,11 +1429,48 @@ def build_preview(args, *, native_after=None):
     stamp = snapshot_stamp(comparable)
     if previous.get("probe_settings") != stamp:
         previous = {}
-    round_record = collect_round(proxies, args.probes, previous)
+    paths = {name: value[1] for name, value in explicit_paths(proxies).items()}
+    binding = stability_binding(paths, sources, args.probes)
+    preparation_path = HOME / "guarded-stability.json"
+    preparation = json.loads(preparation_path.read_bytes()) if preparation_path.exists() else {}
+    if preparation and (preparation.get("version") != 1
+                        or not isinstance(preparation.get("rounds"), list)
+                        or len(preparation["rounds"]) > 3):
+        raise RuntimeError("Invalid private stability preparation")
+    slot = native_after.isoformat() if native_after is not None else None
+    if (preparation.get("input") != binding or preparation.get("slot") != slot
+            or (preparation.get("rounds") and
+                previous_release.get("round", 0) >= preparation["rounds"][-1]["round"])):
+        preparation = {"version": 1, "input": binding, "slot": slot, "paths": paths, "rounds": []}
+    rounds = preparation["rounds"]
+    if 0 < len(rounds) < 3 and epoch_ms() < rounds[-1]["finished"] + STABILITY_GAP:
+        raise StabilityPending(rounds[-1]["finished"] + STABILITY_GAP)
+    if len(rounds) < 3:
+        round_record = collect_round(proxies, args.probes, preparation.get("latest", previous),
+                                     health_only=len(rounds) < 2)
+        round_record["finished"] = epoch_ms()
+    else:
+        round_record = preparation["latest"]
     members, _, _, _, refreshed = guarded_inputs(args.native_unlock_job, "observed-sources", after=native_after)
     if refreshed != source_revision:
         raise NativeUnlockPending("Native source or unlock evidence changed during observation")
     round_record["probe_settings"] = stamp
+    if len(rounds) < 3:
+        rounds.append({
+            "round": round_record["round"], "finished": round_record["finished"],
+            "outage": round_record["outage"],
+            "health_urls": round_record.get("health_urls", []),
+            "health_controls": round_record.get("health_controls", []),
+            "records": [item for item in round_record["records"]
+                        if item["metric"] == "health" and item["round_started"] == round_record["round"]],
+        })
+        preparation["latest"] = round_record
+        # One atomic owner records the completed round before any auxiliary file.
+        write_state(preparation_path, preparation)
+        write_state(path, round_record)
+    if len(rounds) < 3:
+        raise StabilityPending(rounds[-1]["finished"] + STABILITY_GAP)
+    stable = stability_deadlines(rounds, epoch_ms(), args.probes["health"])
     with TemporaryDirectory(dir=SPOOL, prefix="run-") as temporary:
         staging = Path(temporary)
         bundle, batch = rule_snapshot(staging)
@@ -1391,14 +1481,13 @@ def build_preview(args, *, native_after=None):
         eligibility = {**round_record, "records": [*round_record["records"], *(asdict(o) for o in native_ai)]}
         configs = guarded_pair(bundle, proxies, eligibility, args.domain, args.geo_origin,
                                epoch_ms(), operators=source_operators(aliases),
-                               region_hints=source_regions(aliases))
+                               region_hints=source_regions(aliases), stable=stable)
         snapshots = {}
         for kind, (raw, wire) in configs.items():
             snapshots[raw["x-home-snapshot"]] = wire
             check_core(staging, kind, "guarded-raw", dump_profile(raw).encode())
             rendered = guarded_at(raw, wire, epoch_ms())
             check_core(staging, kind, "guarded-candidate", dump_profile(rendered).encode())
-    write_state(path, round_record)
     candidate = {
         "batch": batch, "round": round_record["round"], "outage": round_record["outage"],
         "entry_ipv4_policy": 1,
@@ -1409,6 +1498,9 @@ def build_preview(args, *, native_after=None):
         "templates": {kind: raw for kind, (raw, _) in configs.items()},
         "snapshots": snapshots,
     }
+    candidate["stability"] = {"version": 1, "input": binding, "paths": paths,
+                              "rounds": rounds, "snapshots": snapshot_stamp(snapshots)}
+    verify_stability(candidate, args)
     write_state(HOME / "guarded-preview.json", candidate)
     print("private guarded preview", batch, "outage", round_record["outage"],
           "healthy nodes", len(next(iter(configs.values()))[1][0]),
@@ -1569,6 +1661,7 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
         download_admission(candidate, shares)
 
     def verify_inventory(phase):
+        verify_stability(candidate, args)
         if not candidate.get("source_revision"):
             raise RuntimeError("Native inventory changed or lacks source evidence; refresh the guarded candidate")
         members, _, sources, _, source_revision = guarded_inputs(args.native_unlock_job, phase)

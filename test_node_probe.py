@@ -247,6 +247,25 @@ class ProbeTest(unittest.TestCase):
                           "client_ready": ["a"]})
         self.assertEqual(verified_ipv4_proxies([NODE], result["ipv4_verified"], result["census_completed"]), [NODE])
 
+    def test_health_only_warmup_keeps_head_checks_without_exit_or_throughput(self):
+        def collect(name, path, identity, settings, started):
+            self.assertNotIn("exit", settings)
+            self.assertNotIn("speed", settings)
+            self.assertEqual(settings["client_health"], ["a", "b"])
+            return ([Observation(identity, "health", started, started, "success")],
+                    ("a", 0.1), {"a": "success", "b": "success"}, ["a", "b"])
+        settings = {"concurrency": 1, "health": ["a", "b"], "timeout": 3,
+                    "exit": {"trace": "fixture"}, "speed": {"size": 65536}}
+        with (patch("node_probe.controlled_targets", return_value=["a", "b"]),
+              patch("node_probe.client_health_passes", return_value=True),
+              patch("node_probe.collect_node", side_effect=collect),
+              patch("node_probe.sample_speed") as speed):
+            record = collect_round([NODE], settings, {}, health_only=True)
+        self.assertFalse(record["outage"])
+        speed.assert_not_called()
+        self.assertIn("exit", settings)
+        self.assertIn("speed", settings)
+
     def test_download_attempts_with_invalid_results_still_rotate(self):
         paths = {"A": ([NODE], "a"), "B": ([NODE], "b")}
         settings = {"url": "https://speed.test", "count": 2, "size": 1024, "budget": 1024,

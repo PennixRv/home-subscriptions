@@ -5,6 +5,7 @@ from typing import Literal
 
 HOUR = 3_600_000
 BUSINESS = {"openai": "US", "gemini": "US", "claude": None}
+STABILITY_GAP = 300_000
 
 
 @dataclass(frozen=True)
@@ -17,6 +18,35 @@ class Observation:
     exit_country: str | None = None
     exit_ip: str | None = None
     exit_checks: dict[str, str] | None = None
+
+
+def stability_deadlines(rounds, now, health_urls):
+    """Three complete, separated rounds; unknown or a failed round cannot be skipped."""
+    if len(rounds) != 3:
+        raise ValueError("Stability requires exactly three rounds")
+    passed = []
+    previous_end = None
+    for row in rounds:
+        start, end = row["round"], row["finished"]
+        if (type(start) is not int or type(end) is not int or not 0 < start <= end <= now
+                or (previous_end is not None and start < previous_end + STABILITY_GAP)):
+            raise ValueError("Invalid stability round timing")
+        previous_end = end
+        own = {}
+        for raw in row["records"]:
+            item = Observation(**raw)
+            if item.metric != "health" or item.round_started != start:
+                raise ValueError("Unrelated stability observation")
+            if (not start <= item.observed_at <= end or item.identity in own
+                    or item.result not in {"success", "failed", "unknown"}):
+                raise ValueError("Conflicting or invalid stability observation")
+            own[item.identity] = item
+        controls = (row.get("outage") is False and row.get("health_urls") == health_urls
+                    and row.get("health_controls") == health_urls)
+        passed.append({identity: item.observed_at + 12 * HOUR for identity, item in own.items()
+                       if controls and item.result == "success" and now < item.observed_at + 12 * HOUR})
+    return {identity: min(row[identity] for row in passed)
+            for identity in passed[0].keys() & passed[1].keys() & passed[2].keys()}
 
 
 def exit_region(evidence, hint=None):
